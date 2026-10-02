@@ -159,7 +159,40 @@ public final class Http {
         }
     }
 
-    /** Скачивает ресурс целиком в память (используется для обложек). */
+    /**
+     * Размер потока из самой ссылки: параметр `clen` в адресе.
+     *
+     * Нужен, чтобы проверить ссылку не с начала, а **с середины**: годная с
+     * нуля ссылка YouTube всё равно может оказаться ограниченной первым
+     * мегабайтом (см. [YtDlp.getVerifiedStreamUrl]), и узнать это можно
+     * только спросив середину.
+     *
+     * @return размер в байтах или 0, если параметра нет
+     */
+    public static long contentLength(String url) {
+        if (url == null) {
+            return 0L;
+        }
+        int at = url.indexOf("clen=");
+        if (at < 0) {
+            return 0L;
+        }
+        int from = at + 5;
+        int to = from;
+        while (to < url.length() && url.charAt(to) >= '0' && url.charAt(to) <= '9') {
+            to++;
+        }
+        if (to == from) {
+            return 0L;
+        }
+        try {
+            return Long.parseLong(url.substring(from, to));
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
+    }
+
+    /** Читает весь поток ответа в память. */
     public static byte[] getBytes(String url, Map<String, String> headers) throws IOException {
         Connection conn = open(url, "GET", headers);
         try {

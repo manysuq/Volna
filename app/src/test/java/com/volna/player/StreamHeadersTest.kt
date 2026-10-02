@@ -13,21 +13,28 @@ import org.junit.Test
  * отвечает 403 на запрос без Range и 206 на запрос с ним, а ExoPlayer при
  * первом открытии файла Range не формирует. Проверено на живом потоке
  * (id LBmQKUdKy8g): без Range — HTTP 403, с Range — HTTP 206.
+ *
+ * Размер куска в проверках записан самой функцией, а не константой: он
+ * подобран по замерам и менялся, а проверять тут надо именно диапазон, а не
+ * его длину.
  */
 class StreamHeadersTest {
 
+    /** Конец куска: позиция плюс длина куска минус один. */
+    private fun chunkEnd(position: Long): Long = position + StreamHeaders.CHUNK_BYTES - 1
+
     @Test
-    fun `первый запрос ограничен мегабайтом`() {
+    fun `первый запрос ограничен куском`() {
         val headers = StreamHeaders.withRange(mapOf("Accept" to "*/*"))
 
-        assertEquals("bytes=0-1048575", headers["Range"])
+        assertEquals("bytes=0-${chunkEnd(0)}", headers["Range"])
     }
 
     @Test
     fun `продолжение просит со своей позиции тем же куском`() {
         val headers = StreamHeaders.withRange(emptyMap(), 500000L)
 
-        assertEquals("bytes=500000-1548575", headers["Range"])
+        assertEquals("bytes=500000-${chunkEnd(500000)}", headers["Range"])
     }
 
     @Test
@@ -36,7 +43,7 @@ class StreamHeadersTest {
         // на живьём замере), поэтому ужимаем до своего куска с той же позиции.
         val result = StreamHeaders.withRange(mapOf("Range" to "bytes=500000-"))
 
-        assertEquals("bytes=500000-1548575", result["Range"])
+        assertEquals("bytes=500000-${chunkEnd(500000)}", result["Range"])
     }
 
     @Test
@@ -59,7 +66,7 @@ class StreamHeadersTest {
 
         assertEquals("*/*", result["Accept"])
         assertEquals("volna", result["User-Agent"])
-        assertEquals("bytes=0-1048575", result["Range"])
+        assertEquals("bytes=0-${chunkEnd(0)}", result["Range"])
     }
 }
 

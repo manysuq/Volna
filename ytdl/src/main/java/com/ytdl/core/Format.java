@@ -30,7 +30,12 @@ public final class Format {
         this.itag = itag == null ? -1 : itag.intValue();
         this.url = Json.str(f, "url");
         this.mimeType = Json.str(f, "mimeType");
-        this.codecs = Json.str(f, "codecs");
+        // Кодеков в объекте формата нет: они лежат внутри mimeType, после
+        // `codecs="..."`. Раньше здесь бралось только поле верхнего уровня,
+        // поэтому codecs всегда был null — и прогрессивный формат (itag 18,
+        // где аудио спрятано именно в codecs) было невозможно отличить от
+        // видео без звука.
+        this.codecs = codecsOf(Json.str(f, "codecs"), this.mimeType);
         this.qualityLabel = Json.firstStr(f, "qualityLabel", "quality");
         this.audioQuality = Json.str(f, "audioQuality");
         this.bitrate = orZero(Json.longOf(f, "bitrate"));
@@ -66,6 +71,28 @@ public final class Format {
 
     public boolean needsDeciphering() {
         return url == null || url.isEmpty();
+    }
+
+    /**
+     * Кодек формата: из поля, а если его нет — из mimeType.
+     *
+     * YouTube отдаёт codecs только внутри mimeType:
+     * `video/mp4; codecs="avc1.42001E, mp4a.40.2"`.
+     */
+    private static String codecsOf(String fromField, String mimeType) {
+        if (fromField != null && !fromField.isEmpty()) {
+            return fromField;
+        }
+        if (mimeType == null) {
+            return null;
+        }
+        int at = mimeType.indexOf("codecs=\"");
+        if (at < 0) {
+            return null;
+        }
+        int from = at + "codecs=\"".length();
+        int to = mimeType.indexOf('"', from);
+        return to < 0 ? null : mimeType.substring(from, to);
     }
 
     private static long orZero(Long v) {

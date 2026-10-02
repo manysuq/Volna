@@ -24,6 +24,10 @@ public final class FormatSelector {
     private static final Pattern DIGITS = Pattern.compile("^\\d{3,4}$");
     private static final Pattern ITAG = Pattern.compile("^\\d+$");
 
+    /** Аудиокодек внутри codecs прогрессивного формата: mp4a, opus, vorbis. */
+    static final Pattern AUDIO_CODEC =
+            Pattern.compile("mp4a|opus|vorbis|ac-3|ec-3", Pattern.CASE_INSENSITIVE);
+
     /** Что скачиваем: видеопоток (возможно null), аудиопоток (возможно null) и контейнер. */
     public static final class Selection {
         public final Format video;
@@ -303,15 +307,36 @@ public final class FormatSelector {
         return null;
     }
 
-    /** Лучший совмещённый поток (видео+аудио в одном файле). */
+    /**
+     * Прогрессивный формат: видео и аудио в одном файле (обычно itag 18).
+     *
+     * Признак не в mimeType: у такого формата он `video/mp4`, поэтому
+     * [Format.hasAudio] по mime всегда false. Аудиокодек спрятан в codecs —
+     * вот по нему и судим. Раньше [bestProgressive] искал Format с обоими
+     * флагами и поэтому не находил ничего никогда: запасной путь «скачать
+     * прогрессивный» был мёртвым.
+     */
+    public static boolean isProgressive(Format f) {
+        return f != null && f.hasVideo && f.codecs != null && AUDIO_CODEC.matcher(f.codecs).find();
+    }
+
+    /**
+     * Самый лёгкий прогрессивный поток (видео+аудио в одном файле).
+     *
+     * Из прогрессивных берётся наименьший по битрейту: для музыкального
+     * плеера видео — ballast, и лишние килобиты в секунду платятся с мобильного
+     * трафика. Именно он выручает, когда ссылка на аудио ограничена первым
+     * мегабайтом (см. [YtDlp.getVerifiedStreamUrl]): отдавать его целиком
+     * можно, а opus-ссылку — нет.
+     */
     public static Format bestProgressive(List<Format> all) {
         Format best = null;
         for (int i = 0; i < all.size(); i++) {
             Format f = all.get(i);
-            if (!f.hasVideo || !f.hasAudio) {
+            if (!isProgressive(f)) {
                 continue;
             }
-            if (best == null || compareVideo(f, best) > 0) {
+            if (best == null || f.bitrate < best.bitrate) {
                 best = f;
             }
         }

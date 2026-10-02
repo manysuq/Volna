@@ -86,6 +86,44 @@ public final class InnerTubeClient {
     }
 
     /**
+     * Ответ одного клиента InnerTube: подпись ссылки привязана именно к нему.
+     */
+    public static final class Answer {
+        public final ClientProfile profile;
+        public final Map<String, Object> response;
+
+        Answer(ClientProfile profile, Map<String, Object> response) {
+            this.profile = profile;
+            this.response = response;
+        }
+    }
+
+    /**
+     * Играбельные ответы **всех** клиентов, а не только первого.
+     *
+     * Зачем: ссылка может быть годной с нуля и мёртвой с середины (см.
+     * [YtDlp.getVerifiedStreamUrl]). Проверить это можно, только попросив
+     * середину, а если ссылка не годится — нужен следующий клиент, а не
+     * повтор того же самого. Поэтому клиенты перебираются наружу.
+     */
+    public List<Answer> players(String videoId) {
+        List<Answer> answers = new ArrayList<Answer>();
+        for (int i = 0; i < profiles.size(); i++) {
+            ClientProfile profile = profiles.get(i);
+            Map<String, Object> response;
+            try {
+                response = fetch(videoId, profile);
+            } catch (IOException e) {
+                continue;
+            }
+            if (isPlayable(response)) {
+                answers.add(new Answer(profile, response));
+            }
+        }
+        return answers;
+    }
+
+    /**
      * Возвращает player-response для видео. Клиенты перебираются по очереди,
      * пока один не отдаст играбельный ответ с форматами.
      */

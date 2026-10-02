@@ -64,58 +64,189 @@ public final class YtDlp {
     /**
      * С какого смещения проверять, что ссылка держит поток целиком.
      *
-     * 256 КБ — это несколько секунд звука. Именно столько успевает проиграть
-     * плеер, прежде чем у него кончится первый кусок и он пойдёт за следующим:
-     * столько и держала ссылка до появления 403.
+     * 256 КБ — это несколько секунд звука: столько успевает проиграть плеер,
+     * прежде чем у него кончится первый кусок и он пойдёт за следующим.
      */
     private static final long PROBE_OFFSET_BYTES = 256L * 1024L;
+
+    /**
+     * Граница окна, за которым ссылка YouTube начинает отдавать 403.
+     *
+     * Замерено на живых ссылках (см. [getVerifiedStreamUrl]): ссылка отдаёт
+     * первые ~1 МБ файла, а дальше 403 — сколько её ни обновляй. Проба
+     * берётся заведомо за этой границей, чтобы ограниченная ссылка была
+     * отвергнута, а не дошла до плеера.
+     */
+    private static final long PROBE_FAR_MIN_BYTES = 1_500_000L;
 
     /**
      * Ссылка на поток вместе с User-Agent, которым её надо открывать.
      *
      * Пара неразделима: подпись ссылки привязана к InnerTube-клиенту, который
-     * её выдал, и открытие чужим User-Agent'ом даёт 403. Возвращать только
-     * ссылку значит отдать вызывающему зашитый где-то UA и гадать, совпал ли.
+     * её выдал, и открыть её чужим User-Agent'ом — значит получить 403.
+     * Возвращать только ссылку значит отдать вызывающему зашитый где-то UA и
+     * гадать, совпал ли.
+     *
+     * [note] — человеческое объяснение выбора: какие форматы и почему были
+     * отвергнуты. Без него в отчёте видно только itag, а историю «аудио не
+     * годилось, взяли прогрессивный» приходится восстанавливать по косвенным
+     * признакам — и это стоило нескольких дней разбора.
      */
     public static final class ResolvedStream {
         public final String url;
         public final String userAgent;
+        public final String note;
 
         public ResolvedStream(String url, String userAgent) {
+            this(url, userAgent, "");
+        }
+
+        public ResolvedStream(String url, String userAgent, String note) {
             this.url = url;
             this.userAgent = userAgent;
+            this.note = note == null ? "" : note;
         }
     }
 
+    /**
+     * Годная с нуля ссылка может быть ограничена первым мегабайтом.
+     *
+     * Замерено на живых ссылках InnerTube (клиенты ANDROID и IOS, itag 251 —
+     * opus/webm): ссылка отдаёт первые ~896 КБ файла, дальше 403. Обновление
+     * ссылки не помогает — новая отдаёт то же самое окно, а не следующую его
+     * часть. Так же ведут себя itag 249 и 139 (окно 512 КБ) и itag 140
+     * (1 МБ). У прогрессивного формата (itag 18, видео+аудио вместе) такого
+     * ограничения нет: файл на 18 МБ читается целиком, кусками по 128 КБ.
+     *
+     * Раньше проверка смотрела только на ноль и на 256 КБ, поэтому такая
+     * ссылка проходила и доходила до плеера. Плеер играл первую минуту, потом
+     * уходил за следующим мегабайтом, получал 403 — и трек начинался заново.
+     *
+     * Теперь ссылка проверяется ещё и с середины файла, а негодная отвергается
+     * в пользу следующего формата, а если не помогло — следующего клиента.
+     */
     public ResolvedStream getVerifiedStreamUrl(DownloadRequest request) throws IOException {
         IOException lastError = null;
+        StringBuilder rejected = new StringBuilder();
+        String videoId = VideoIdExtractor.extract(request.url);
         for (int attempt = 1; attempt <= MAX_URL_ATTEMPTS; attempt++) {
-            List<String> urls = getStreamUrls(request);
-            if (urls.isEmpty()) {
+            // Клиенты перебираются все, а не только первый: годная ссылка может
+            // оказаться ограниченной, и тогда нужен другой InnerTube-клиент,
+            // а не повтор того же самого.
+            List<InnerTubeClient.Answer> answers = client.players(videoId);
+            if (answers.isEmpty()) {
                 throw new YtDlpException("Аудиопоток не найден");
             }
-            String url = urls.get(0);
-            String ua = streamUserAgent(client, request);
-            int status = Http.probeRange(url, ua);
-            if (status != 200 && status != 206) {
-                lastError = new IOException("Ссылка не работает с нуля, HTTP " + status);
-                continue;
+            // Два прохода, а не один: сначала аудио **всех** клиентов, и только
+            // потом прогрессивное. Иначе первый же клиент, у которого аудио
+            // ограничено, отдаст нам своё тяжёлое прогрессивное, и более
+            // экономный вариант от другого клиента мы даже не посмотрим.
+            for (int pass = 0; pass < 2; pass++) {
+                for (InnerTubeClient.Answer answer : answers) {
+                    VideoInfo info = VideoInfo.fromPlayerResponse(videoId, answer.response);
+                    String ua = answer.profile.userAgent;
+                    for (Format candidate : candidateFormats(info, pass)) {
+                        String url = candidate.url;
+                        if (url == null || url.isEmpty()) {
+                            continue;
+                        }
+                        int atZero = Http.probeRange(url, ua);
+                        if (!usable(atZero)) {
+                            lastError = new IOException("itag " + candidate.itag
+                                    + " не отдаёт данные с нуля, HTTP " + atZero);
+                            remember(rejected, lastError.getMessage());
+                            continue;
+                        }
+                        int near = Http.probeRange(url, ua, PROBE_OFFSET_BYTES);
+                        if (!usable(near)) {
+                            lastError = new IOException("itag " + candidate.itag
+                                    + " обрывается со смещения " + PROBE_OFFSET_BYTES
+                                    + " байт, HTTP " + near);
+                            remember(rejected, lastError.getMessage());
+                            continue;
+                        }
+                        long far = farProbeOffset(url);
+                        int farStatus = Http.probeRange(url, ua, far);
+                        if (!usable(farStatus)) {
+                            lastError = new IOException("itag " + candidate.itag
+                                    + " отдаёт только начало файла: проба с " + far
+                                    + " байт дала HTTP " + farStatus);
+                            remember(rejected, lastError.getMessage());
+                            continue;
+                        }
+                        return new ResolvedStream(url, ua, note(rejected));
+                    }
+                }
             }
-            // Годная с нуля ещё не значит годная целиком: плеер через пару
-            // секунд пойдёт за следующим куском уже со смещения. Проверяем и
-            // его, иначе такая ссылка доходит до пользователя и обрывается.
-            int far = Http.probeRange(url, ua, PROBE_OFFSET_BYTES);
-            if (far != 200 && far != 206) {
-                lastError = new IOException(
-                        "Ссылка обрывается со смещения " + PROBE_OFFSET_BYTES
-                                + " байт, HTTP " + far);
-                continue;
-            }
-            return new ResolvedStream(url, ua);
         }
         throw new YtDlpException(
-                "Не удалось получить рабочую ссылку на поток за " + MAX_URL_ATTEMPTS + " попыток",
+                "Не удалось получить рабочую ссылку на поток за " + MAX_URL_ATTEMPTS + " попыток"
+                        + (rejected.length() == 0 ? "" : ": " + rejected),
                 lastError);
+    }
+
+    /**
+     * Коды ответа, которыми проба признаётся годной.
+     *
+     * 416 — «за концом файла». Для пробы это не отказ, а значит, что весь файл
+     * уместился в читаемое окно и ссылка годна целиком.
+     */
+    private static boolean usable(int status) {
+        return status == 200 || status == 206 || status == 416;
+    }
+
+    /**
+     * Смещение для пробы «середины»: заведомо за окном в мегабайт и, если
+     * размер известен, примерно посередине файла.
+     */
+    private static long farProbeOffset(String url) {
+        long clen = Http.contentLength(url);
+        if (clen <= 0L) {
+            return PROBE_FAR_MIN_BYTES;
+        }
+        long far = Math.max(PROBE_FAR_MIN_BYTES, clen / 2L);
+        return Math.min(far, Math.max(0L, clen - Http.PROBE_CHUNK_BYTES));
+    }
+
+    /**
+     * Форматы одного клиента для стриминга.
+     *
+     * [pass] 0 — лучшее аудио (трафика в разы меньше), 1 — самый лёгкий
+     * прогрессивный поток. Прогрессивный тяжелее в разы, зато отдаётся целиком:
+     * на аудио-ссылках YouTube ставит ограничение в первые ~1 МБ файла, и на
+     * прогрессивных — нет.
+     */
+    private List<Format> candidateFormats(VideoInfo info, int pass) {
+        if (pass == 1) {
+            List<Format> out = new ArrayList<Format>();
+            Format progressive = FormatSelector.bestProgressive(info.formats());
+            if (progressive != null) {
+                out.add(progressive);
+            }
+            return out;
+        }
+        List<Format> out = new ArrayList<Format>();
+        try {
+            Format audio = FormatSelector.bestAudio(info.formats());
+            if (audio != null) {
+                out.add(audio);
+            }
+        } catch (YtDlpException e) {
+            // аудиоформатов нет — во втором проходе попробуем прогрессивный
+        }
+        return out;
+    }
+
+    /** Пометка для отчёта: что отвергли, прежде чем взять рабочую ссылку. */
+    private static String note(StringBuilder rejected) {
+        return rejected.toString();
+    }
+
+    private static void remember(StringBuilder rejected, String message) {
+        if (rejected.length() > 0) {
+            rejected.append("; ");
+        }
+        rejected.append(message);
     }
 
     /**
@@ -264,7 +395,27 @@ public final class YtDlp {
     private FormatSelector.Selection selectFor(DownloadRequest request, VideoInfo info) {
         String spec = request.audioOnly
                 ? "bestaudio" : (request.format == null ? "bestvideo+bestaudio" : request.format);
-        return FormatSelector.select(info, spec);
+        FormatSelector.Selection selection = FormatSelector.select(info, spec);
+        if (!request.audioOnly) {
+            return selection;
+        }
+        // Скачивание аудио имеет ту же проблему, что и стриминг: ссылка на
+        // opus/m4a отдаёт только первые ~1 МБ файла, и загрузка обрывается на
+        // середине трека. Проверяем ссылку с середины и, если она limited,
+        // берём самый лёгкий прогрессивный поток — он отдаётся целиком.
+        Format audio = selection.audio;
+        if (audio == null || audio.url == null || audio.url.isEmpty()) {
+            return selection;
+        }
+        String ua = streamUserAgent(client, request);
+        if (usable(Http.probeRange(audio.url, ua, farProbeOffset(audio.url)))) {
+            return selection;
+        }
+        Format progressive = FormatSelector.bestProgressive(info.formats());
+        if (progressive == null) {
+            return selection;
+        }
+        return new FormatSelector.Selection(progressive, null, progressive.container);
     }
 
     private File resolveTarget(DownloadRequest request, VideoInfo info,

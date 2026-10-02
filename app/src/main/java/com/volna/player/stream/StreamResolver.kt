@@ -50,7 +50,11 @@ class StreamResolver {
                 Log.i(TAG, "Рабочая ссылка для ${track.id}: itag=$itag client=$client")
                 com.volna.player.LogBuffer.d(
                     TAG,
-                    "ссылка получена, itag=$itag клиент=$client",
+                    "ссылка получена, itag=$itag клиент=$client" +
+                        // Что было отвергнуто до неё. Без этой строки в отчёте
+                        // видно только itag, и невозможно понять, почему взяли
+                        // прогрессивный поток вместо аудио.
+                        if (resolved.note.isEmpty()) "" else " (${resolved.note})",
                 )
                 Resolved(url, resolved.userAgent)
             }
