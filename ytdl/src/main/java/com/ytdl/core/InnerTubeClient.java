@@ -57,6 +57,41 @@ public final class InnerTubeClient {
         list.add(new ClientProfile(3, "ANDROID", "20.10.38",
                 "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip", androidExtra));
 
+        // Музыкальные клиенты и VISIONOS — из-за ограничения на первые ~1 МБ
+        // файла (см. [YtDlp.getVerifiedStreamUrl]). У клиентов ANDROID и IOS
+        // аудио-ссылка отдаёт только начало файла, и трек обрывается на
+        // первом мегабайте; приходится брать прогрессивный поток с видео,
+        // то есть платить вчетверо большим трафиком.
+        //
+        // Ссылки этих клиентов ограничения не имеют (проверено на живых
+        // ссылках: аудио в 4.5 МБ читается целиком). Поэтому они в списке, а
+        // какой именно подойдёт, решает проверка ссылки: неподходящий клиент
+        // отбрасывается, и мы ничем не платим, кроме одного запроса.
+        //
+        // Порядок важен только для скорости: клиенты перебираются лениво, и
+        // следующий опрашивается, только если предыдущий не дал годного аудио.
+        Map<String, Object> androidMusicExtra = new LinkedHashMap<String, Object>();
+        androidMusicExtra.put("androidSdkVersion", Integer.valueOf(30));
+        list.add(new ClientProfile(21, "ANDROID_MUSIC", "7.27.52",
+                "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 11) gzip",
+                androidMusicExtra));
+
+        Map<String, Object> iosMusicExtra = new LinkedHashMap<String, Object>();
+        iosMusicExtra.put("deviceMake", "Apple");
+        iosMusicExtra.put("deviceModel", "iPhone16,2");
+        list.add(new ClientProfile(26, "IOS_MUSIC", "7.28.1",
+                "com.google.ios.youtubemusic/7.28.1 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X)",
+                iosMusicExtra));
+
+        Map<String, Object> visionosExtra = new LinkedHashMap<String, Object>();
+        visionosExtra.put("deviceMake", "Apple");
+        visionosExtra.put("deviceModel", "RealityDevice17,1");
+        visionosExtra.put("osName", "visionOS");
+        visionosExtra.put("osVersion", "26.5.23O471");
+        list.add(new ClientProfile(101, "VISIONOS", "1.02",
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15"
+                        + " (KHTML, like Gecko) Version/26.0 Safari/605.1.15", visionosExtra));
+
         Map<String, Object> vrExtra = new LinkedHashMap<String, Object>();
         vrExtra.put("androidSdkVersion", Integer.valueOf(32));
         list.add(new ClientProfile(28, "ANDROID_VR", "1.60.19",
@@ -99,28 +134,67 @@ public final class InnerTubeClient {
     }
 
     /**
-     * Играбельные ответы **всех** клиентов, а не только первого.
+     * Играбельные ответы клиентов, по одному на клиент, **лениво**.
      *
-     * Зачем: ссылка может быть годной с нуля и мёртвой с середины (см.
-     * [YtDlp.getVerifiedStreamUrl]). Проверить это можно, только попросив
-     * середину, а если ссылка не годится — нужен следующий клиент, а не
-     * повтор того же самого. Поэтому клиенты перебираются наружу.
+     * Зачем: годная с нуля ссылка может оказаться отдающей только начало
+     * файла (см. [YtDlp.getVerifiedStreamUrl]), и тогда нужен следующий
+     * клиент. Значит клиентов надо перебирать, но тянуть все ответы сразу
+     * нельзя: каждый — это отдельный запрос к InnerTube, и клиенты, которые
+     * не понадобятся, просто задерживали бы запуск трека на секунды.
+     *
+     * Поэтому следующий клиент опрашивается только тогда, когда до него
+     * действительно дошли. Уже полученные ответы не переспрашиваются при
+     * повторном проходе.
      */
-    public List<Answer> players(String videoId) {
-        List<Answer> answers = new ArrayList<Answer>();
-        for (int i = 0; i < profiles.size(); i++) {
-            ClientProfile profile = profiles.get(i);
-            Map<String, Object> response;
-            try {
-                response = fetch(videoId, profile);
-            } catch (IOException e) {
-                continue;
-            }
-            if (isPlayable(response)) {
-                answers.add(new Answer(profile, response));
-            }
+    public Answers players(final String videoId) {
+        return new Answers(videoId);
+    }
+
+    /** Ленивый перебор клиентов: см. [players]. */
+    public final class Answers implements Iterable<Answer> {
+        private final String videoId;
+        /** Ответы, которые уже получены: их повторно не спрашиваем. */
+        private final List<Answer> fetched = new ArrayList<Answer>();
+        /** Следующий профиль, который ещё не опрошен. */
+        private int profileAt;
+
+        Answers(String videoId) {
+            this.videoId = videoId;
         }
-        return answers;
+
+        @Override
+        public java.util.Iterator<Answer> iterator() {
+            return new java.util.Iterator<Answer>() {
+                private int at;
+
+                @Override
+                public boolean hasNext() {
+                    // Тянем следующий профиль, пока ответов не хватит или
+                    // профили не кончатся.
+                    while (fetched.size() <= at && profileAt < profiles.size()) {
+                        ClientProfile profile = profiles.get(profileAt++);
+                        Map<String, Object> response;
+                        try {
+                            response = fetch(videoId, profile);
+                        } catch (IOException e) {
+                            continue;
+                        }
+                        if (isPlayable(response)) {
+                            fetched.add(new Answer(profile, response));
+                        }
+                    }
+                    return at < fetched.size();
+                }
+
+                @Override
+                public Answer next() {
+                    if (!hasNext()) {
+                        throw new java.util.NoSuchElementException();
+                    }
+                    return fetched.get(at++);
+                }
+            };
+        }
     }
 
     /**

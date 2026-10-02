@@ -5,6 +5,7 @@ import com.ytdl.json.JsonWriter;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -133,16 +134,19 @@ public final class YtDlp {
             // Клиенты перебираются все, а не только первый: годная ссылка может
             // оказаться ограниченной, и тогда нужен другой InnerTube-клиент,
             // а не повтор того же самого.
-            List<InnerTubeClient.Answer> answers = client.players(videoId);
-            if (answers.isEmpty()) {
-                throw new YtDlpException("Аудиопоток не найден");
-            }
+            InnerTubeClient.Answers answers = client.players(videoId);
             // Два прохода, а не один: сначала аудио **всех** клиентов, и только
             // потом прогрессивное. Иначе первый же клиент, у которого аудио
             // ограничено, отдаст нам своё тяжёлое прогрессивное, и более
             // экономный вариант от другого клиента мы даже не посмотрим.
             for (int pass = 0; pass < 2; pass++) {
                 for (InnerTubeClient.Answer answer : answers) {
+                    if (pass == 0 && cappedAudioRecently(answer.profile.name)) {
+                        // Проверяли этот клиент недавно, и его аудио-ссылка
+                        // отдавала только начало файла. Повторная проверка стоит
+                        // запроса к InnerTube и почти наверняка даст то же.
+                        continue;
+                    }
                     VideoInfo info = VideoInfo.fromPlayerResponse(videoId, answer.response);
                     String ua = answer.profile.userAgent;
                     for (Format candidate : candidateFormats(info, pass)) {
@@ -172,17 +176,48 @@ public final class YtDlp {
                                     + " отдаёт только начало файла: проба с " + far
                                     + " байт дала HTTP " + farStatus);
                             remember(rejected, lastError.getMessage());
+                            if (pass == 0) {
+                                // Аудио у этого клиента ограничено первым
+                                // мегабайтом: запоминаем, чтобы следующий трек
+                                // не платил за ту же проверку.
+                                markCappedAudio(answer.profile.name);
+                            }
                             continue;
                         }
                         return new ResolvedStream(url, ua, note(rejected));
                     }
                 }
             }
+            // Клиенты кончились и ни одна ссылка не годится. Повторять тот же
+            // перебор бессмысленно: ограничение на стороне YouTube, а не у нас.
+            if (lastError != null) {
+                break;
+            }
         }
         throw new YtDlpException(
                 "Не удалось получить рабочую ссылку на поток за " + MAX_URL_ATTEMPTS + " попыток"
                         + (rejected.length() == 0 ? "" : ": " + rejected),
                 lastError);
+    }
+
+    /**
+     * Клиенты, у которых аудио-ссылка отдаёт только начало файла.
+     *
+     * Ограничение держится на стороне YouTube и от трека к треку не меняется,
+     * поэтому результат запоминается на [CAPPED_CLIENT_MINUTES] минут: иначе
+     * каждый трек платил бы лишние запросы к InnerTube, зная ответ заранее.
+     */
+    private static final Map<String, Long> cappedAudio = new HashMap<String, Long>();
+
+    private static final long CAPPED_CLIENT_MINUTES = 15L * 60L * 1000L;
+
+    private static void markCappedAudio(String client) {
+        cappedAudio.put(client, System.currentTimeMillis() + CAPPED_CLIENT_MINUTES);
+    }
+
+    private static boolean cappedAudioRecently(String client) {
+        Long until = cappedAudio.get(client);
+        return until != null && until > System.currentTimeMillis();
     }
 
     /**
