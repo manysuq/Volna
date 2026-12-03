@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -174,6 +175,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     /** Поколение playStream: устаревший resolve не должен ронять очередь. */
     private var playGeneration = 0L
 
+    /** Текущая задача переподключения: отменяется при смене трека. */
+    private var reconnectJob: Job? = null
+
     /** Ссылка на текущий поток: нужна, чтобы перезапустить после обрыва. */
     private var currentUrl: String? = null
 
@@ -209,6 +213,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private fun play(track: Track, queue: List<Track>, album: AlbumContext?) {
         albumContext = album
         playGeneration++
+        reconnectJob?.cancel()
         val myGeneration = playGeneration
         _nowPlaying.value = track
         _streamState.value = StreamState.Resolving
@@ -240,6 +245,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 val nextResolved = resolver.resolve(next)
                 if (nextResolved != null && myGeneration == playGeneration) {
                     streamQueue.add(next to nextResolved.url)
+                    attachRotatingLink(next, nextResolved.url, nextResolved.userAgent)
                     PlaybackService.appendToQueue(getApplication(), next, nextResolved.url)
                 }
             }
@@ -258,11 +264,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         currentUrl = url
         if (resetQueue) {
             streamQueue = mutableListOf(track to url)
+            PlaybackService.clearStreamSessions()
         } else {
             val index = streamQueue.indexOfFirst { it.first.id == track.id }
             if (index >= 0) streamQueue[index] = track to url else streamQueue.add(0, track to url)
         }
-        if (linkRotates) attachRotatingLink(track, url)
+        if (linkRotates) attachRotatingLink(track, url, userAgent)
         PlaybackService.playStream(
             getApplication(), track, url,
             streamQueue.toList(),
@@ -288,11 +295,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private fun reconnect(app: Application) {
         val track = _nowPlaying.value ?: return
         if (track.isLive) return                       // у трансляций ссылка не протухает
-        viewModelScope.launch {
+        val myGeneration = playGeneration
+        reconnectJob?.cancel()
+        reconnectJob = viewModelScope.launch {
             // Ссылка может не получиться с первого раза — тогда повторяем
             // внутри того же цикла, а не ждём новой ошибки от плеера: ошибки
             // уже не будет, некому её породить.
-            while (true) {
+            while (myGeneration == playGeneration) {
                 retryAttempts++
                 val attempt = retryAttempts
                 _streamState.value = StreamState.Resolving
@@ -303,7 +312,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     "переподключение №$attempt: «${track.title}»",
                 )
                 delay(ReconnectPolicy.delayMs(attempt))
+                if (myGeneration != playGeneration) return@launch
                 val resolved = resolver.resolve(track)
+                if (myGeneration != playGeneration) return@launch
                 if (resolved != null) {
                     startPlayback(track, resolved.url, resetQueue = false, userAgent = resolved.userAgent)
                     return@launch
@@ -368,6 +379,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         )
         albumContext = null
         playGeneration++
+        reconnectJob?.cancel()
         retryAttempts = 0
         _nowPlaying.value = track
         _streamState.value = StreamState.Ready
@@ -450,7 +462,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
      * Блокируется именно этот поток, а не главный, так что интерфейс не
      * замирает. Изменения состояния идут с главного потока.
      */
-    private fun attachRotatingLink(track: Track, url: String) {
+    private fun attachRotatingLink(track: Track, url: String, userAgent: String? = null) {
         val session = StreamSession(
             refreshBlocking = {
                 val fresh = runBlocking { resolver.resolve(track) }
@@ -465,8 +477,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     fresh.url
                 }
             },
+            userAgent = userAgent,
         ).also { it.adopt(url) }
-        PlaybackService.attachStreamSession(session)
+        PlaybackService.attachStreamSession(url, session)
     }
 
     /** Готовая ссылка на трек в YouTube для «Поделиться». */

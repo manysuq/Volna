@@ -10,6 +10,8 @@ package com.volna.player.player
 internal class StreamSession(
     /** Свежая ссылка. Вызывается из потока загрузки, поэтому обязана быть блокирующей. */
     private val refreshBlocking: (() -> String?)?,
+    /** User-Agent клиента, который выдал ссылку. */
+    val userAgent: String? = null,
 ) {
 
     /** Текущая ссылка. */

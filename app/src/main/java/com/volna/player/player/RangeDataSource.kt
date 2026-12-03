@@ -45,7 +45,9 @@ internal class RangeDataSource(
         // живьём вышло, что открытый конец даёт 403, а ограниченный кусок —
         // 206. Теперь кусок ограничен всегда: `bytes=N..N+1МБ`.
         var headers = StreamHeaders.withRange(dataSpec.httpRequestHeaders, dataSpec.position)
-        userAgent.value?.let { headers = headers + (StreamHeaders.USER_AGENT to it) }
+        if (headers.keys.none { it.equals(StreamHeaders.USER_AGENT, ignoreCase = true) }) {
+            userAgent.value?.let { headers = headers + (StreamHeaders.USER_AGENT to it) }
+        }
         val patched = dataSpec.buildUpon()
             .setHttpRequestHeaders(headers)
             .build()

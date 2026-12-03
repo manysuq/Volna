@@ -33,6 +33,7 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.volna.player.search.Track
 import com.volna.player.stream.StreamResolver
+import java.util.concurrent.ConcurrentHashMap
 import java.io.File
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -107,7 +108,7 @@ class PlaybackService : MediaSessionService() {
         val rotatingFactory = DataSource.Factory {
             RotatingStreamDataSource(
                 createFor = { RangeDataSource(httpFactory.createDataSource(), streamUserAgent) },
-                session = streamSession,
+                sessionFor = { uri -> streamSessions[uri.toString()] },
             )
         }
         val upstream = DefaultDataSource.Factory(this, rotatingFactory)
@@ -170,8 +171,7 @@ class PlaybackService : MediaSessionService() {
      * кладёт свежую ссылку. Пока он null — ведём себя как раньше, без
      * переподключения внутри источника.
      */
-    @Volatile
-    internal var streamSession: StreamSession? = null
+    private val streamSessions = ConcurrentHashMap<String, StreamSession>()
 
     private var inForeground = false
 
@@ -389,8 +389,13 @@ class PlaybackService : MediaSessionService() {
      * по которой система решила убрать foreground-сервис, навсегда оставляла
      * приложение без музыки — до перезапуска вручную.
      */
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int =
-        START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+        if (intent?.action == ACTION_START_FOREGROUND) {
+            promoteToForeground()
+        }
+        return START_STICKY
+    }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
 
@@ -441,11 +446,15 @@ class PlaybackService : MediaSessionService() {
         exoPlayer?.release()
         mediaSession = null
         exoPlayer = null
+        inForeground = false
+        streamSessions.clear()
+        if (instance === this) instance = null
         super.onDestroy()
     }
 
     companion object {
         private const val TAG = "PlaybackService"
+        private const val ACTION_START_FOREGROUND = "com.volna.player.START_FOREGROUND"
         private const val NOTIFICATION_CHANNEL_ID = "ytdl_playback"
         private const val NOTIFICATION_ID = 1001
         /** Как часто сторож смотрит на позицию. */
@@ -562,7 +571,7 @@ class PlaybackService : MediaSessionService() {
             val intent = Intent(context, PlaybackService::class.java)
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                 try {
-                    context.startForegroundService(intent)
+                    context.startForegroundService(intent.setAction(ACTION_START_FOREGROUND))
                 } catch (e: Exception) {
                     Log.w(TAG, "startForegroundService: ${e.message}")
                 }
@@ -579,8 +588,12 @@ class PlaybackService : MediaSessionService() {
          * [refreshBlocking] вызывается из потока загрузки ExoPlayer, поэтому
          * обязан быть блокирующим: так он и сделан в ViewModel.
          */
-        internal fun attachStreamSession(session: StreamSession) {
-            instance?.streamSession = session
+        internal fun attachStreamSession(url: String, session: StreamSession) {
+            instance?.streamSessions?.put(url, session)
+        }
+
+        internal fun clearStreamSessions() {
+            instance?.streamSessions?.clear()
         }
 
         /**

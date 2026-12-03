@@ -304,7 +304,7 @@ fun PlayerContent(
                             onQueryChange = viewModel::onQueryChange,
                             onDownload = viewModel::download,
                             onCancelDownload = viewModel::cancelDownload,
-                            onPlay = { track, all -> viewModel.playStream(track, all) },
+                            onPlay = { track, _ -> viewModel.playStream(track, emptyList()) },
                             favoriteIds = favoriteIds,
                             onToggleFavorite = viewModel::toggleFavorite,
                         )

@@ -36,10 +36,13 @@ import java.io.IOException
 internal class RotatingStreamDataSource(
     /** Создаёт источник под конкретный адрес. */
     private val createFor: (String) -> DataSource,
-    private val session: StreamSession?,
+    private val sessionFor: (Uri) -> StreamSession?,
 ) : DataSource {
 
     private var upstream: DataSource? = null
+
+    /** Сессия текущего открытого потока. */
+    private var activeSession: StreamSession? = null
 
     /** Спецификация, по которой открыли поток: из неё берём заголовки и адрес. */
     private var base: DataSpec? = null
@@ -81,7 +84,8 @@ internal class RotatingStreamDataSource(
         // отработан. Это и есть главное отличие от прежнего поведения: отказа
         // не будет, потому что к моменту, когда старая кончится, новая уже
         // готова.
-        session?.let { it.refreshIfNeeded() }
+        activeSession = sessionFor(dataSpec.uri)
+        activeSession?.let { it.refreshIfNeeded() }
 
         val started = ChunkPump(
             openChunk = { position -> openChunkAt(position) },
@@ -107,7 +111,7 @@ internal class RotatingStreamDataSource(
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         val pump = pump ?: throw IOException("Источник не открыт")
         val read = pump.read(buffer, offset, length)
-        if (read > 0) session?.onRead(read.toLong())
+        if (read > 0) activeSession?.onRead(read.toLong())
         return read
     }
 
@@ -119,6 +123,7 @@ internal class RotatingStreamDataSource(
     override fun close() {
         pump = null
         base = null
+        activeSession = null
         closeUpstream()
     }
 
@@ -134,11 +139,10 @@ internal class RotatingStreamDataSource(
         closeUpstream()
 
         var failure: IOException? = null
-        val first = session?.url
-        if (first != null) {
-            if (openAt(spec, first, position)) return logChunk(position, spec.position)
-            failure = lastFailure
-        }
+        val session = activeSession
+        val first = session?.url ?: spec.uri.toString()
+        if (openAt(spec, first, position)) return logChunk(position, spec.position)
+        failure = lastFailure
 
         // Не открылось. Ссылка битая — берём новую и пробуем ещё раз, не
         // отдавая ошибку наружу: на улице слышно был бы обрыв.
@@ -189,14 +193,14 @@ internal class RotatingStreamDataSource(
             // сообщил — оставляем прежний, а не затираем.
             StreamChunks.totalFrom(headers)?.let { total = it }
             pump?.total = total
-            session?.onOpened(url)
+            activeSession?.onOpened(url)
             true
         } catch (e: IOException) {
             // Адрес не годен. Сбрасываем источник и пробуем следующий.
             // Причину запоминаем: она и есть ответ, что именно сломалось.
             lastFailure = e
             closeUpstream()
-            session?.onFailed(url)
+            activeSession?.onFailed(url)
             false
         }
     }
@@ -210,8 +214,10 @@ internal class RotatingStreamDataSource(
      * заново ставит [RangeDataSource] — уже от нужной позиции.
      */
     private fun specFor(spec: DataSpec, url: String, position: Long): DataSpec {
-        val headers = spec.httpRequestHeaders
+        val filtered = spec.httpRequestHeaders
             .filterKeys { !it.equals(StreamHeaders.RANGE, ignoreCase = true) }
+        val agent = activeSession?.userAgent
+        val headers = if (agent != null) filtered + (StreamHeaders.USER_AGENT to agent) else filtered
         return spec.buildUpon()
             .setUri(url)
             .setPosition(position)
