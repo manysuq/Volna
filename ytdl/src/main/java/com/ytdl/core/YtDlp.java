@@ -5,10 +5,13 @@ import com.ytdl.json.JsonWriter;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Точка входа библиотеки: получить метаданные, выбрать формат, скачать,
@@ -176,15 +179,14 @@ public final class YtDlp {
                                     + " отдаёт только начало файла: проба с " + far
                                     + " байт дала HTTP " + farStatus);
                             remember(rejected, lastError.getMessage());
-                            if (pass == 0) {
-                                // Аудио у этого клиента ограничено первым
-                                // мегабайтом: запоминаем, чтобы следующий трек
-                                // не платил за ту же проверку.
-                                markCappedAudio(answer.profile.name);
-                            }
                             continue;
                         }
                         return new ResolvedStream(url, ua, note(rejected));
+                    }
+                    if (pass == 0 && lastError != null) {
+                        // Ни один аудиоформат этого клиента не прошёл проверку:
+                        // запоминаем, чтобы следующий трек не платил за ту же проверку.
+                        markCappedAudio(answer.profile.name);
                     }
                 }
             }
@@ -207,7 +209,7 @@ public final class YtDlp {
      * поэтому результат запоминается на [CAPPED_CLIENT_MINUTES] минут: иначе
      * каждый трек платил бы лишние запросы к InnerTube, зная ответ заранее.
      */
-    private static final Map<String, Long> cappedAudio = new HashMap<String, Long>();
+    private static final Map<String, Long> cappedAudio = new ConcurrentHashMap<String, Long>();
 
     private static final long CAPPED_CLIENT_MINUTES = 15L * 60L * 1000L;
 
@@ -261,14 +263,25 @@ public final class YtDlp {
             return out;
         }
         List<Format> out = new ArrayList<Format>();
-        try {
-            Format audio = FormatSelector.bestAudio(info.formats());
-            if (audio != null) {
-                out.add(audio);
+        List<Format> all = info.formats();
+        for (int i = 0; i < all.size(); i++) {
+            Format f = all.get(i);
+            if (!f.hasVideo && f.hasAudio) {
+                out.add(f);
             }
-        } catch (YtDlpException e) {
-            // аудиоформатов нет — во втором проходе попробуем прогрессивный
         }
+        Collections.sort(out, new Comparator<Format>() {
+            @Override
+            public int compare(Format a, Format b) {
+                if (a.bitrate != b.bitrate) {
+                    return a.bitrate > b.bitrate ? -1 : 1;
+                }
+                if (a.audioChannels != b.audioChannels) {
+                    return a.audioChannels > b.audioChannels ? -1 : 1;
+                }
+                return 0;
+            }
+        });
         return out;
     }
 

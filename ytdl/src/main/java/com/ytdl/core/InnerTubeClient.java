@@ -21,6 +21,8 @@ import java.util.Map;
 public final class InnerTubeClient {
 
     private static final String ENDPOINT = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+    private static final String VISITOR_ENDPOINT = "https://music.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
+    private static volatile String visitorData;
 
     /** Описание одного InnerTube-клиента. */
     public static final class ClientProfile {
@@ -52,37 +54,8 @@ public final class InnerTubeClient {
     public static List<ClientProfile> defaultProfiles() {
         List<ClientProfile> list = new ArrayList<ClientProfile>();
 
-        Map<String, Object> androidExtra = new LinkedHashMap<String, Object>();
-        androidExtra.put("androidSdkVersion", Integer.valueOf(34));
-        list.add(new ClientProfile(3, "ANDROID", "20.10.38",
-                "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip", androidExtra));
-
-        // Музыкальные клиенты и VISIONOS — из-за ограничения на первые ~1 МБ
-        // файла (см. [YtDlp.getVerifiedStreamUrl]). У клиентов ANDROID и IOS
-        // аудио-ссылка отдаёт только начало файла, и трек обрывается на
-        // первом мегабайте; приходится брать прогрессивный поток с видео,
-        // то есть платить вчетверо большим трафиком.
-        //
-        // Ссылки этих клиентов ограничения не имеют (проверено на живых
-        // ссылках: аудио в 4.5 МБ читается целиком). Поэтому они в списке, а
-        // какой именно подойдёт, решает проверка ссылки: неподходящий клиент
-        // отбрасывается, и мы ничем не платим, кроме одного запроса.
-        //
-        // Порядок важен только для скорости: клиенты перебираются лениво, и
-        // следующий опрашивается, только если предыдущий не дал годного аудио.
-        Map<String, Object> androidMusicExtra = new LinkedHashMap<String, Object>();
-        androidMusicExtra.put("androidSdkVersion", Integer.valueOf(30));
-        list.add(new ClientProfile(21, "ANDROID_MUSIC", "7.27.52",
-                "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 11) gzip",
-                androidMusicExtra));
-
-        Map<String, Object> iosMusicExtra = new LinkedHashMap<String, Object>();
-        iosMusicExtra.put("deviceMake", "Apple");
-        iosMusicExtra.put("deviceModel", "iPhone16,2");
-        list.add(new ClientProfile(26, "IOS_MUSIC", "7.28.1",
-                "com.google.ios.youtubemusic/7.28.1 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X)",
-                iosMusicExtra));
-
+        // VISIONOS идёт первым: с visitorData и X-Goog-Visitor-Id он отдаёт
+        // полные аудиоформаты (itag 251 Opus 160k и itag 140 AAC 128k) без 403.
         Map<String, Object> visionosExtra = new LinkedHashMap<String, Object>();
         visionosExtra.put("deviceMake", "Apple");
         visionosExtra.put("deviceModel", "RealityDevice17,1");
@@ -92,11 +65,10 @@ public final class InnerTubeClient {
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15"
                         + " (KHTML, like Gecko) Version/26.0 Safari/605.1.15", visionosExtra));
 
-        Map<String, Object> vrExtra = new LinkedHashMap<String, Object>();
-        vrExtra.put("androidSdkVersion", Integer.valueOf(32));
-        list.add(new ClientProfile(28, "ANDROID_VR", "1.60.19",
-                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12) gzip",
-                vrExtra));
+        Map<String, Object> androidExtra = new LinkedHashMap<String, Object>();
+        androidExtra.put("androidSdkVersion", Integer.valueOf(34));
+        list.add(new ClientProfile(3, "ANDROID", "20.10.38",
+                "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip", androidExtra));
 
         Map<String, Object> iosExtra = new LinkedHashMap<String, Object>();
         iosExtra.put("deviceMake", "Apple");
@@ -106,6 +78,14 @@ public final class InnerTubeClient {
         list.add(new ClientProfile(5, "IOS", "20.10.4",
                 "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X)",
                 iosExtra));
+
+        Map<String, Object> vrExtra = new LinkedHashMap<String, Object>();
+        vrExtra.put("androidSdkVersion", Integer.valueOf(32));
+        vrExtra.put("deviceMake", "Oculus");
+        vrExtra.put("deviceModel", "Quest 3");
+        list.add(new ClientProfile(28, "ANDROID_VR", "1.60.19",
+                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                vrExtra));
 
         return Collections.unmodifiableList(list);
     }
@@ -233,12 +213,56 @@ public final class InnerTubeClient {
         return lastProfile;
     }
 
+    private static String getVisitorData() {
+        String existing = visitorData;
+        if (existing != null && !existing.isEmpty()) {
+            return existing;
+        }
+        try {
+            Map<String, Object> client = new LinkedHashMap<String, Object>();
+            client.put("clientName", "WEB_REMIX");
+            client.put("clientVersion", "1.20250310.01.00");
+            client.put("hl", "en");
+            client.put("gl", "US");
+
+            Map<String, Object> context = new LinkedHashMap<String, Object>();
+            context.put("client", client);
+
+            Map<String, Object> body = new LinkedHashMap<String, Object>();
+            body.put("context", context);
+
+            Map<String, String> headers = new LinkedHashMap<String, String>();
+            headers.put("Content-Type", "application/json");
+            headers.put("Origin", "https://music.youtube.com");
+
+            String text = Http.post(VISITOR_ENDPOINT, JsonWriter.write(body), headers);
+            Map<String, Object> parsed = Json.parseObject(text);
+            rememberVisitorData(parsed);
+            return visitorData;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static void rememberVisitorData(Map<String, Object> root) {
+        String vd = Json.str(Json.obj(root, "responseContext"), "visitorData");
+        if (vd != null && !vd.isEmpty()) {
+            visitorData = vd;
+        }
+    }
+
     private Map<String, Object> fetch(String videoId, ClientProfile profile) throws IOException {
+        String vd = getVisitorData();
+
         Map<String, Object> client = new LinkedHashMap<String, Object>();
-        client.put("clientName", Integer.valueOf(profile.id));
+        client.put("clientName", profile.name);
         client.put("clientVersion", profile.version);
+        client.put("userAgent", profile.userAgent);
         client.put("hl", "en");
         client.put("gl", "US");
+        if (vd != null && !vd.isEmpty()) {
+            client.put("visitorData", vd);
+        }
         client.putAll(profile.extra);
 
         Map<String, Object> context = new LinkedHashMap<String, Object>();
@@ -258,10 +282,15 @@ public final class InnerTubeClient {
         headers.put("Origin", "https://www.youtube.com");
         headers.put("X-Youtube-Client-Name", String.valueOf(profile.id));
         headers.put("X-Youtube-Client-Version", profile.version);
+        if (vd != null && !vd.isEmpty()) {
+            headers.put("X-Goog-Visitor-Id", vd);
+        }
 
         String text = Http.post(ENDPOINT, JsonWriter.write(body), headers);
         try {
-            return Json.parseObject(text);
+            Map<String, Object> parsed = Json.parseObject(text);
+            rememberVisitorData(parsed);
+            return parsed;
         } catch (JsonException e) {
             throw new YtDlpException("Некорректный JSON от InnerTube: " + e.getMessage());
         }
