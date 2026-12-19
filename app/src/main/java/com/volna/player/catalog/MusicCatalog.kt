@@ -2,7 +2,10 @@ package com.volna.player.catalog
 
 import android.util.Log
 import com.volna.player.search.Track
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -25,6 +28,9 @@ object MusicCatalog {
     private val SINGLE_SUFFIX = Regex("\\s*-\\s*Single\\s*$", RegexOption.IGNORE_CASE)
     private const val BASE = "https://itunes.apple.com/search"
     private const val LOOKUP = "https://itunes.apple.com/lookup"
+    private const val CATALOG_TTL_MS = 10 * 60 * 1000L
+    private val artistAlbums = CatalogSnapshots<Pair<Long, Int>, List<Album>>(12, CATALOG_TTL_MS)
+    private val albumTracks = CatalogSnapshots<Long, List<CatalogTrack>>(32, CATALOG_TTL_MS)
 
     /** Исполнитель. */
     data class Artist(
@@ -64,27 +70,29 @@ object MusicCatalog {
 
     /** Альбомы исполнителя. */
     suspend fun albumsOf(artist: Artist, limit: Int = 60): List<Album> =
-        withContext(Dispatchers.IO) {
-            val url = "$LOOKUP?id=${artist.id}&entity=album&limit=$limit"
-            val results = request(url) ?: return@withContext emptyList()
-            results.mapNotNull { item ->
-                if (item.optString("wrapperType") != "collection") return@mapNotNull null
-                val id = item.optLong("collectionId", 0L)
-                val title = item.optString("collectionName")
-                if (id == 0L || title.isEmpty()) return@mapNotNull null
-                Album(
-                    id = id,
-                    // убираем служебный хвост " - Single"
-                    title = title.replace(SINGLE_SUFFIX, "").trim(),
-                    artistName = item.optString("artistName", artist.name),
-                    year = item.optString("releaseDate").take(4),
-                    artworkUrl = artwork(item, 600),
-                    trackCount = item.optInt("trackCount"),
-                )
-            }.sortedByDescending { it.year }.also {
-                Log.d(TAG, "Альбомов у ${artist.name}: ${it.size}")
+        artistAlbums.getOrLoad(artist.id to limit) {
+            withContext(Dispatchers.IO) {
+                val url = "$LOOKUP?id=${artist.id}&entity=album&limit=$limit"
+                val results = request(url) ?: return@withContext null
+                results.mapNotNull { item ->
+                    if (item.optString("wrapperType") != "collection") return@mapNotNull null
+                    val id = item.optLong("collectionId", 0L)
+                    val title = item.optString("collectionName")
+                    if (id == 0L || title.isEmpty()) return@mapNotNull null
+                    Album(
+                        id = id,
+                        // убираем служебный хвост " - Single"
+                        title = title.replace(SINGLE_SUFFIX, "").trim(),
+                        artistName = item.optString("artistName", artist.name),
+                        year = item.optString("releaseDate").take(4),
+                        artworkUrl = artwork(item, 600),
+                        trackCount = item.optInt("trackCount"),
+                    )
+                }.sortedByDescending { it.year }.also {
+                    Log.d(TAG, "Альбомов у ${artist.name}: ${it.size}")
+                }
             }
-        }
+        }.orEmpty()
 
     /**
      * Треки альбома. Их нельзя стримить напрямую: id iTunes не является
@@ -92,21 +100,31 @@ object MusicCatalog {
      * чтобы экран мог найти версию на YouTube.
      */
     suspend fun tracksOf(album: Album): List<CatalogTrack> =
-        withContext(Dispatchers.IO) {
-            val url = "$LOOKUP?id=${album.id}&entity=song"
-            val results = request(url) ?: return@withContext emptyList()
-            results.filter { it.optString("wrapperType") == "track" }.mapNotNull { item ->
-                val name = item.optString("trackName")
-                if (name.isEmpty()) return@mapNotNull null
-                CatalogTrack(
-                    number = item.optInt("trackNumber"),
-                    title = name,
-                    artistName = item.optString("artistName", album.artistName),
-                    durationMs = item.optLong("trackTimeMillis"),
-                    artworkUrl = artwork(item, 300),
-                )
-            }.sortedBy { it.number }.also { Log.d(TAG, "Треков в альбоме: ${it.size}") }
-        }
+        albumTracks.getOrLoad(album.id) {
+            withContext(Dispatchers.IO) {
+                val url = "$LOOKUP?id=${album.id}&entity=song"
+                val results = request(url) ?: return@withContext null
+                parseTracks(results, album.artistName).also { Log.d(TAG, "Треков в альбоме: ${it.size}") }
+            }
+        }.orEmpty()
+
+    internal fun parseTracks(results: List<JSONObject>, defaultArtist: String): List<CatalogTrack> =
+        results.mapNotNull { item ->
+            if (item.optString("wrapperType") != "track") return@mapNotNull null
+            val name = item.optString("trackName")
+            if (name.isBlank()) return@mapNotNull null
+            CatalogTrack(
+                number = item.optInt("trackNumber"),
+                title = name,
+                artistName = item.optString("artistName", defaultArtist),
+                durationMs = item.optLong("trackTimeMillis"),
+                artworkUrl = artwork(item, 300),
+                discNumber = item.optInt("discNumber", 1).coerceAtLeast(1),
+                trackId = item.optLong("trackId").takeIf { it > 0 },
+            )
+        }.sortedWith(compareBy<CatalogTrack> { it.discNumber }.thenBy {
+            it.number.takeIf { number -> number > 0 } ?: Int.MAX_VALUE
+        })
 
     /** Трек альбома: как искать его на YouTube. */
     data class CatalogTrack(
@@ -115,6 +133,8 @@ object MusicCatalog {
         val artistName: String,
         val durationMs: Long,
         val artworkUrl: String,
+        val discNumber: Int = 1,
+        val trackId: Long? = null,
     ) {
         /** Готовый запрос для нашего поиска на YouTube. */
         val searchQuery: String
@@ -124,7 +144,7 @@ object MusicCatalog {
         fun toTrack(found: Track): Track = found
     }
 
-    private fun request(url: String): List<JSONObject>? {
+    private suspend fun request(url: String): List<JSONObject>? {
         var connection: HttpURLConnection? = null
         return try {
             connection = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -133,21 +153,21 @@ object MusicCatalog {
                 readTimeout = 20_000
                 setRequestProperty("User-Agent", "iTunes/12.0 (Android)")
             }
+            currentCoroutineContext().ensureActive()
             val code = connection.responseCode
+            currentCoroutineContext().ensureActive()
             if (code != 200) {
                 Log.w(TAG, "Запрос каталога вернул HTTP $code")
                 null
             } else {
-                val text = connection.inputStream.bufferedReader().use { it.readText() }
-                val array = JSONObject(text).optJSONArray("results")
-                if (array == null) {
-                    emptyList()
-                } else {
-                    (0 until array.length()).mapNotNull { array.optJSONObject(it) }
-                }
+                val text = connection.inputStream.use { readCatalogBody(it) }
+                val array = JSONObject(text).optJSONArray("results") ?: return null
+                (0 until array.length()).mapNotNull { array.optJSONObject(it) }
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
-            Log.e(TAG, "Ошибка каталога: ${e.message}", e)
+            Log.w(TAG, "Ошибка каталога: ${e.javaClass.simpleName}")
             null
         } finally {
             connection?.disconnect()

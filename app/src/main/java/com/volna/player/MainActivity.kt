@@ -39,7 +39,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.volna.player.catalog.MusicCatalog
 import com.volna.player.player.PlaybackService
@@ -158,8 +161,6 @@ fun PlayerContent(
     val nowPlaying by viewModel.nowPlaying.collectAsStateWithLifecycle()
     val isPlaying by viewModel.isPlaying.collectAsStateWithLifecycle()
     val streamState by viewModel.streamState.collectAsStateWithLifecycle()
-    val position by viewModel.position.collectAsStateWithLifecycle()
-    val duration by viewModel.duration.collectAsStateWithLifecycle()
     val isBuffering by viewModel.isBuffering.collectAsStateWithLifecycle()
     val repeatMode by viewModel.repeatMode.collectAsStateWithLifecycle()
     val shuffle by viewModel.shuffle.collectAsStateWithLifecycle()
@@ -224,14 +225,15 @@ fun PlayerContent(
         }
     }
 
-    // Позиция и состояние плеера
-    LaunchedEffect(Unit) {
-        while (true) {
-            PlaybackService.player(context)?.let {
-                viewModel.onProgress(it.currentPosition, it.duration)
-                viewModel.onPlaybackStateChanged(it.isPlaying)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle, context, viewModel) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                PlaybackService.player(context)?.let {
+                    viewModel.onProgress(it.currentPosition, it.duration)
+                }
+                delay(500)
             }
-            delay(500)
         }
     }
 
@@ -279,6 +281,8 @@ fun PlayerContent(
                 modifier = Modifier.weight(1f),
                 snackbarHost = { SnackbarHost(snackbarHost) },
                 bottomBar = {
+                    val position by viewModel.position.collectAsStateWithLifecycle()
+                    val duration by viewModel.duration.collectAsStateWithLifecycle()
                     MiniPlayer(
                         current = nowPlaying,
                         isPlaying = isPlaying,
@@ -402,34 +406,46 @@ fun PlayerContent(
 
         val current = nowPlaying
         if (fullPlayer && current != null) {
-            FullPlayerScreen(
-                track = current,
-                isPlaying = isPlaying,
-                isBuffering = isBuffering,
-                streamState = streamState,
-                positionMs = position,
-                durationMs = duration,
-                repeatMode = repeatMode,
-                isShuffled = shuffle,
-                canShuffle = shuffleAvailable,
-                downloadState = progress[current.id]?.state,
-                onTogglePlay = viewModel::togglePlayPause,
-                onSeek = viewModel::seekTo,
-                onSkipBy = viewModel::skipBy,
-                onNext = viewModel::nextTrack,
-                onPrevious = viewModel::previousTrack,
-                onToggleRepeat = viewModel::cycleRepeat,
-                onToggleShuffle = viewModel::toggleShuffle,
-                onDownload = { viewModel.download(current) },
-                onCancelDownload = { viewModel.cancelDownload(current.id) },
-                onShare = { shareTrack(context, current) },
-                onRetry = viewModel::retryStream,
-                isFavorite = nowPlaying?.id in favoriteIds,
-                onToggleFavorite = { nowPlaying?.let(viewModel::toggleFavorite) },
-                onCollapse = { fullPlayer = false },
-            )
+            PlaybackProgress(viewModel) { position, duration ->
+                FullPlayerScreen(
+                    track = current,
+                    isPlaying = isPlaying,
+                    isBuffering = isBuffering,
+                    streamState = streamState,
+                    positionMs = position,
+                    durationMs = duration,
+                    repeatMode = repeatMode,
+                    isShuffled = shuffle,
+                    canShuffle = shuffleAvailable,
+                    downloadState = progress[current.id]?.state,
+                    onTogglePlay = viewModel::togglePlayPause,
+                    onSeek = viewModel::seekTo,
+                    onSkipBy = viewModel::skipBy,
+                    onNext = viewModel::nextTrack,
+                    onPrevious = viewModel::previousTrack,
+                    onToggleRepeat = viewModel::cycleRepeat,
+                    onToggleShuffle = viewModel::toggleShuffle,
+                    onDownload = { viewModel.download(current) },
+                    onCancelDownload = { viewModel.cancelDownload(current.id) },
+                    onShare = { shareTrack(context, current) },
+                    onRetry = viewModel::retryStream,
+                    isFavorite = nowPlaying?.id in favoriteIds,
+                    onToggleFavorite = { nowPlaying?.let(viewModel::toggleFavorite) },
+                    onCollapse = { fullPlayer = false },
+                )
+            }
         }
     }
+}
+
+@Composable
+private fun PlaybackProgress(
+    viewModel: PlayerViewModel,
+    content: @Composable (positionMs: Long, durationMs: Long) -> Unit,
+) {
+    val position by viewModel.position.collectAsStateWithLifecycle()
+    val duration by viewModel.duration.collectAsStateWithLifecycle()
+    content(position, duration)
 }
 
 /**

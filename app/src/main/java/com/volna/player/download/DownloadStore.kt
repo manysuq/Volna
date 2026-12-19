@@ -6,6 +6,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.AtomicFile
+import java.io.FileNotFoundException
 import com.volna.player.search.Track
 import org.json.JSONArray
 import org.json.JSONObject
@@ -46,17 +48,25 @@ class DownloadStore(context: Context) {
 
     private val appContext = context.applicationContext
     private val resolver = appContext.contentResolver
-    private val registryFile: File get() = File(appContext.filesDir, "downloads.json")
+    private val registry = AtomicFile(File(appContext.filesDir, "downloads.json"))
+
+    private companion object {
+        val registryLock = Any()
+        val legacyPublishLock = Any()
+    }
 
     /** Публичная папка с треками; на старых версиях — она же корень записи. */
     val publicDirName: String = "${Environment.DIRECTORY_MUSIC}/Volna"
 
     // ── Реестр ────────────────────────────────────────────────────────────
 
-    fun list(): List<SavedTrack> {
-        if (!registryFile.exists()) return emptyList()
+    fun list(): List<SavedTrack> = synchronized(registryLock) {
+        runCatching { readRegistry() }.getOrDefault(emptyList()).filter { exists(it.uri) }
+    }
+
+    private fun readRegistry(): List<SavedTrack> {
         return try {
-            val array = JSONArray(registryFile.readText())
+            val array = JSONArray(registry.readFully().toString(Charsets.UTF_8))
             (0 until array.length()).mapNotNull { i ->
                 val o = array.optJSONObject(i) ?: return@mapNotNull null
                 SavedTrack(
@@ -70,11 +80,10 @@ class DownloadStore(context: Context) {
                     thumbnailUrl = o.optString("thumb"),
                     sizeBytes = o.optLong("size"),
                     savedAt = o.optLong("savedAt"),
-                ).takeIf { it.id.isNotEmpty() && it.uri.isNotEmpty() && exists(it.uri) }
+                ).takeIf { it.id.isNotEmpty() && it.uri.isNotEmpty() }
             }
-        } catch (e: Exception) {
-            // Повреждённый реестр не должен ронять запуск: считаем, что
-            // скачанного нет. Файлы при этом остаются на месте.
+        } catch (e: FileNotFoundException) {
+            if (registry.baseFile.exists()) throw e
             emptyList()
         }
     }
@@ -91,7 +100,14 @@ class DownloadStore(context: Context) {
                 },
             )
         }
-        runCatching { registryFile.writeText(array.toString()) }
+        val stream = registry.startWrite()
+        try {
+            stream.write(array.toString().toByteArray(Charsets.UTF_8))
+            registry.finishWrite(stream)
+        } catch (e: Exception) {
+            registry.failWrite(stream)
+            throw e
+        }
     }
 
     fun find(trackId: String): SavedTrack? = list().firstOrNull { it.id == trackId }
@@ -100,9 +116,6 @@ class DownloadStore(context: Context) {
 
     // ── Публикация файла в общую папку ─────────────────────────────────────
 
-    private fun fileName(track: Track): String =
-        com.ytdl.core.FileUtils.sanitizeName(track.title) + ".m4a"
-
     /**
      * Кладёт готовый файл в общую папку и возвращает uri для воспроизведения.
      *
@@ -110,37 +123,44 @@ class DownloadStore(context: Context) {
      * ни медиатеке, ни другим приложениям, поэтому прерванная загрузка не
      * оставит half-файла в Music.
      */
-    fun publish(source: File, track: Track): String? =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            publishViaMediaStore(source, fileName(track))
+    fun publish(source: File, track: Track): String? {
+        if (source.length() <= 0L) return null
+        val type = SavedAudioType.fromExtension(source.extension) ?: return null
+        val name = com.ytdl.core.FileUtils.sanitizeName(track.title) + "." + type.extension
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            publishViaMediaStore(source, name, type.mime)
         } else {
-            publishLegacy(source, fileName(track))
+            publishLegacy(source, name)
         }
+    }
 
-    private fun publishViaMediaStore(source: File, name: String): String? = try {
-        val values = ContentValues().apply {
-            put(MediaStore.Audio.Media.DISPLAY_NAME, name)
-            put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4")
-            put(MediaStore.Audio.Media.RELATIVE_PATH, publicDirName)
-            put(MediaStore.Audio.Media.IS_MUSIC, 1)
-            put(MediaStore.Audio.Media.IS_PENDING, 1)
-        }
-        val uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
-        if (uri == null) {
-            null
-        } else {
-            resolver.openOutputStream(uri)?.use { out ->
-                source.inputStream().use { it.copyTo(out) }
+    private fun publishViaMediaStore(source: File, name: String, mime: String): String? {
+        var pending: Uri? = null
+        return try {
+            val values = ContentValues().apply {
+                put(MediaStore.Audio.Media.DISPLAY_NAME, name)
+                put(MediaStore.Audio.Media.MIME_TYPE, mime)
+                put(MediaStore.Audio.Media.RELATIVE_PATH, publicDirName)
+                put(MediaStore.Audio.Media.IS_MUSIC, 1)
+                put(MediaStore.Audio.Media.IS_PENDING, 1)
             }
-            resolver.update(
-                uri,
-                ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) },
-                null, null,
-            )
+            val uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+            pending = uri
+            val out = resolver.openOutputStream(uri) ?: return null
+            out.use { stream -> source.inputStream().use { it.copyTo(stream) } }
+            if (resolver.update(
+                    uri,
+                    ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) },
+                    null, null,
+                ) != 1
+            ) return null
+            pending = null
             uri.toString()
+        } catch (e: Exception) {
+            null
+        } finally {
+            pending?.let { uri -> runCatching { resolver.delete(uri, null, null) } }
         }
-    } catch (e: Exception) {
-        null
     }
 
     @Suppress("DEPRECATION")
@@ -150,12 +170,23 @@ class DownloadStore(context: Context) {
             "Volna",
         )
         if (!dir.exists() && !dir.mkdirs()) return null
-        val target = File(dir, name)
+        var staged: File? = null
         return try {
-            source.inputStream().use { input -> target.outputStream().use { input.copyTo(it) } }
-            Uri.fromFile(target).toString()
-        } catch (e: Exception) {
+            val partial = File.createTempFile(".volna-", ".part", dir)
+            staged = partial
+            source.inputStream().use { input -> partial.outputStream().use { input.copyTo(it) } }
+            synchronized(legacyPublishLock) {
+                val stem = name.substringBeforeLast('.')
+                val ext = name.substringAfterLast('.')
+                var target = File(dir, name)
+                var suffix = 2
+                while (target.exists()) target = File(dir, "$stem (${suffix++}).$ext")
+                if (partial.renameTo(target)) Uri.fromFile(target).toString() else null
+            }
+        } catch (_: Exception) {
             null
+        } finally {
+            staged?.delete()
         }
     }
 
@@ -173,24 +204,28 @@ class DownloadStore(context: Context) {
             sizeBytes = sizeBytes,
             savedAt = System.currentTimeMillis(),
         )
-        save(list().filterNot { it.id == item.id } + item)
+        synchronized(registryLock) {
+            save(readRegistry().filterNot { it.id == item.id } + item)
+        }
         return item
     }
 
     /** Удаляет файл и запись реестра. */
-    fun remove(trackId: String): Boolean {
-        val item = find(trackId) ?: return false
-        val removed = runCatching {
-            val uri = Uri.parse(item.uri)
-            if (uri.scheme == "file") {
-                uri.path?.let { File(it).delete() } != null
-            } else {
-                resolver.delete(uri, null, null) > 0
-            }
-        }.getOrDefault(false)
-        save(list().filterNot { it.id == trackId })
-        return removed
+    fun remove(trackId: String): Boolean = synchronized(registryLock) {
+        val items = runCatching { readRegistry() }.getOrElse { return false }
+        val item = items.firstOrNull { it.id == trackId } ?: return false
+        if (!deletePublished(item.uri)) return false
+        runCatching { save(items.filterNot { it.id == trackId }) }.isSuccess
     }
+
+    internal fun deletePublished(uriString: String): Boolean = runCatching {
+        val uri = Uri.parse(uriString)
+        if (uri.scheme == "file") {
+            uri.path?.let { File(it).delete() } == true
+        } else {
+            resolver.delete(uri, null, null) > 0
+        }
+    }.getOrDefault(false)
 
     /** Файл на месте? Иначе запись протухла — её надо выкинуть из реестра. */
     private fun exists(uriString: String): Boolean = try {

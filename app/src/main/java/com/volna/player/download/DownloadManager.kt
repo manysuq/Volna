@@ -6,14 +6,21 @@ import com.ytdl.core.ProgressListener
 import com.ytdl.core.YtDlp
 import com.volna.player.R
 import com.volna.player.search.Track
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -25,8 +32,8 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class DownloadManager(private val context: Context) {
 
-    private val ytdlp = YtDlp()
-    private val scope = CoroutineScope(Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val slots = Semaphore(3)
 
     /** Публичное хранилище: общая папка Music/Volna + реестр скачанного. */
     val store = DownloadStore(context)
@@ -34,33 +41,37 @@ class DownloadManager(private val context: Context) {
     private val _progress = MutableStateFlow<Map<String, DownloadProgress>>(emptyMap())
     val progress: StateFlow<Map<String, DownloadProgress>> = _progress.asStateFlow()
 
-    private val jobs = ConcurrentHashMap<String, Job>()
+    private data class Active(val job: Job, val downloader: YtDlp)
 
-    /** Запускает скачивание аудио трека. Возвращает файл или ошибку. */
-    fun download(track: Track, audioOnly: Boolean = true, onDone: (Result<File>) -> Unit) {
-        if (jobs.containsKey(track.id)) return
+    private val jobs = ConcurrentHashMap<String, Active>()
 
-        val job = scope.launch {
-            // Сначала во временный файл: MediaStore требует готовый поток,
-            // а писать напрямую в него нельзя. Временный каталог чистится
-            // системой, поэтому недоудалённый файл не копится.
-            val target = File(tempDir(), fileName(track))
-            try {
-                val request = DownloadRequest(track.videoUrl)
-                    .outputDir(tempDir())
-                    .format(if (audioOnly) "bestaudio" else "bestvideo+bestaudio")
-                    .outputTemplate("%(title)s.%(ext)s")
-                    .overwrite(true)
-                    .writeThumbnail(false)
-
-                val file = withContext(Dispatchers.IO) {
-                    ytdlp.download(request, object : ProgressListener {
+    /** Запускает скачивание аудио трека. */
+    fun download(track: Track, audioOnly: Boolean = true, onDone: (Result<SavedTrack>) -> Unit) {
+        val downloader = YtDlp()
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            var workingDir: File? = null
+            var committed = false
+            val result = try {
+                slots.withPermit {
+                    val dir = File(context.cacheDir, "volna-dl-" + java.util.UUID.randomUUID())
+                    check(dir.mkdir()) { "Could not create download directory" }
+                    workingDir = dir
+                    val request = DownloadRequest(track.videoUrl)
+                        .outputDir(dir)
+                        .format(if (audioOnly) "bestaudio" else "bestvideo+bestaudio")
+                        .outputTemplate("%(title)s.%(ext)s")
+                        .overwrite(true)
+                        .writeThumbnail(false)
+                    val job = currentCoroutineContext()[Job]!!
+                    val file = downloader.download(request, object : ProgressListener {
                         override fun onStart(totalBytes: Long, fileName: String) {
-                            update(track.id) { it.copy(total = totalBytes, fileName = fileName) }
+                            if (job.isActive) update(track.id) {
+                                it.copy(state = DownloadState.DOWNLOADING, total = totalBytes, fileName = fileName)
+                            }
                         }
 
                         override fun onProgress(downloadedBytes: Long, totalBytes: Long, bytesPerSecond: Double) {
-                            update(track.id) {
+                            if (job.isActive) update(track.id) {
                                 it.copy(
                                     downloaded = downloadedBytes,
                                     total = if (totalBytes > 0) totalBytes else it.total,
@@ -70,61 +81,67 @@ class DownloadManager(private val context: Context) {
                         }
 
                         override fun onFinish(file: File) = Unit
-
-                        override fun onError(error: Exception) {
-                            update(track.id) { it.copy(error = error.message) }
-                        }
+                        override fun onError(error: Exception) = Unit
                     })
-                }
-                // Публикуем в общую папку: во внутреннем хранилище файл
-                // не найти ни файловым менеджером, ни музыкальной библиотекой,
-                // и он исчезает при удалении приложения.
-                val uri = store.publish(file, track)
-                if (uri == null) {
-                    file.delete()
-                    update(track.id) {
-                        it.copy(
-                            state = DownloadState.FAILED,
-                            error = context.getString(R.string.download_publish_failed),
-                        )
+                    job.ensureActive()
+                    val uri = store.publish(file, track)
+                        ?: error(context.getString(R.string.download_publish_failed))
+                    val saved = try {
+                        job.ensureActive()
+                        store.remember(track, uri, file.length())
+                    } catch (e: Exception) {
+                        store.deletePublished(uri)
+                        throw e
                     }
-                    onDone(Result.failure(IllegalStateException("publish failed")))
-                    return@launch
+                    committed = true
+                    update(track.id) { it.copy(state = DownloadState.DONE, path = uri, saved = true) }
+                    Result.success(saved)
                 }
-                store.remember(track, uri, file.length())
-                file.delete()
-                update(track.id) { it.copy(state = DownloadState.DONE, path = uri, saved = true) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                val message = e.message ?: e.javaClass.simpleName
-                update(track.id) { it.copy(state = DownloadState.FAILED, error = message) }
-                onDone(Result.failure(e))
+                currentCoroutineContext().ensureActive()
+                update(track.id) { it.copy(state = DownloadState.FAILED, error = e.message ?: e.javaClass.simpleName) }
+                Result.failure(e)
             } finally {
-                jobs.remove(track.id)
+                workingDir?.deleteRecursively()
+                if (!committed && currentCoroutineContext()[Job]?.isCancelled == true) {
+                    _progress.update { it - track.id }
+                }
             }
+            onDone(result)
         }
-        jobs[track.id] = job
-        update(track.id) { it.copy(state = DownloadState.QUEUED) }
+        val active = Active(job, downloader)
+        if (jobs.putIfAbsent(track.id, active) != null) {
+            job.cancel()
+            return
+        }
+        _progress.update { it + (track.id to DownloadProgress(track.id)) }
+        job.invokeOnCompletion { error ->
+            if (error is CancellationException) {
+                _progress.update { current ->
+                    if (current[track.id]?.saved == true) current else current - track.id
+                }
+            }
+            jobs.remove(track.id, active)
+        }
+        job.start()
     }
 
-    /** Отменяет активную загрузку трека. */
+    /** Отменяет только выбранную загрузку. */
     fun cancel(trackId: String) {
-        ytdlp.cancel()
-        jobs.remove(trackId)?.cancel()
-        _progress.value = _progress.value.toMutableMap().apply { remove(trackId) }
+        val active = jobs[trackId] ?: return
+        active.job.cancel()
+        active.downloader.cancel()
     }
 
-    fun isDownloading(trackId: String): Boolean = jobs.containsKey(trackId)
+    fun isDownloading(trackId: String): Boolean = jobs[trackId]?.job?.isActive == true
 
     fun progressOf(trackId: String): DownloadProgress? = _progress.value[trackId]
 
     private fun update(trackId: String, block: (DownloadProgress) -> DownloadProgress) {
-        _progress.value = _progress.value.toMutableMap().apply {
-            this[trackId] = block(this[trackId] ?: DownloadProgress(trackId))
+        _progress.update { current ->
+            current + (trackId to block(current[trackId] ?: DownloadProgress(trackId)))
         }
     }
-
-    private fun tempDir(): File = File(context.cacheDir, "music-dl").apply { mkdirs() }
-
-    private fun fileName(track: Track): String =
-        com.ytdl.core.FileUtils.sanitizeName(track.title) + ".m4a"
 }

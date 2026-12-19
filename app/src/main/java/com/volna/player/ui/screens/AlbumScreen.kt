@@ -16,7 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
@@ -104,20 +104,10 @@ fun AlbumScreen(
                 ) { androidx.compose.material3.LoadingIndicator(Modifier.size(48.dp)) }
             }
         } else {
-            itemsIndexed(tracks) { index, track ->
+            itemsIndexed(tracks, key = { index, _ -> "album:${album.id}:$index" }) { index, track ->
                 AlbumTrackRow(index + 1, track) { onPlay(track) }
             }
         }
-    }
-}
-
-/** androidx LazyListScope.itemsIndexed для списка треков. */
-private fun androidx.compose.foundation.lazy.LazyListScope.itemsIndexed(
-    tracks: List<MusicCatalog.CatalogTrack>,
-    content: @Composable (Int, MusicCatalog.CatalogTrack) -> Unit,
-) {
-    items(count = tracks.size, key = { tracks[it].number }) { index ->
-        content(index, tracks[index])
     }
 }
 

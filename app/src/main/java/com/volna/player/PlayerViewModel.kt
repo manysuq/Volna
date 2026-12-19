@@ -12,12 +12,15 @@ import com.volna.player.library.LibraryStore
 import com.volna.player.library.Playlist
 import com.volna.player.download.DownloadProgress
 import com.volna.player.player.ArtistQueue
+import com.volna.player.player.LatestWork
 import com.volna.player.player.PlaybackService
 import com.volna.player.player.ReconnectPolicy
 import com.volna.player.player.StreamSession
+import com.volna.player.player.adjacentQueueIndex
 import com.volna.player.search.Track
 import com.volna.player.search.RecommendationClient
 import com.volna.player.search.SearchMode
+import com.volna.player.search.FallbackSearch
 import com.volna.player.search.TrackRepository
 import com.volna.player.stream.StreamResolver
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,7 +29,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -39,6 +48,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private val repository = TrackRepository()
     private val resolver = StreamResolver()
+    private val catalogSearch = FallbackSearch()
+    private val playback = LatestWork()
+    private val regularSearch = LatestWork()
+    private val artistSearch = LatestWork()
+    private val catalogDetails = LatestWork()
+    private val recommendationSearch = LatestWork()
+    private val savedRefresh = LatestWork()
 
     val downloads = DownloadManager(app)
 
@@ -113,21 +129,30 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             PlaybackService.buffering.collect { _isBuffering.value = it }
         }
         viewModelScope.launch {
+            PlaybackService.isPlayingState.collect { _isPlaying.value = it }
+        }
+        viewModelScope.launch {
             PlaybackService.error.collect { message ->
+                if (message != null && PlaybackService.currentMediaId.value != _nowPlaying.value?.id) return@collect
                 _playbackError.value = message
                 if (message != null) _streamState.value = StreamState.Error(message)
             }
         }
         viewModelScope.launch {
             // Поток отвалился: молча берём свежую ссылку и переподключаемся
-            PlaybackService.faults.collect { reconnect(app) }
+            PlaybackService.faults.collect { interruption ->
+                val track = _nowPlaying.value ?: return@collect
+                if (track.id == interruption.mediaId) reconnect(app, interruption.positionMs)
+            }
         }
         viewModelScope.launch {
             // Плеер стоит, хотя играть должен. В фоне сеть для приложения
             // режется, буфер доигрывает и всё: ошибки при этом нет — плеер
             // просто молча стоит. Лечится тем же, чем обрыв, — свежей ссылкой.
-            PlaybackService.stalled.collect { positionMs ->
+            PlaybackService.stalled.collect { interruption ->
                 val track = _nowPlaying.value ?: return@collect
+                if (track.id != interruption.mediaId || playingLocalFile || _streamState.value != StreamState.Ready) return@collect
+                val positionMs = interruption.positionMs
                 com.volna.player.LogBuffer.w(
                     "PlayerViewModel",
                     "зависание на ${positionMs / 1000}с, перезапускаем поток оттуда же",
@@ -149,12 +174,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             // _nowPlaying до этого показывал предыдущий трек — отсюда и баг
             // «играет Столетняя война, а в мини-плеере Вселенная».
             PlaybackService.currentMediaId.collect { mediaId ->
-                if (mediaId == null) return@collect
+                if (mediaId == null || _streamState.value != StreamState.Ready) return@collect
                 val queued = streamQueue.firstOrNull { it.first.id == mediaId }?.first
                 if (queued != null && queued.id != _nowPlaying.value?.id) {
                     _nowPlaying.value = queued
                     _playbackError.value = null
                     _streamState.value = StreamState.Ready
+                    loadRecommendations(queued)
                 }
             }
         }
@@ -163,27 +189,18 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     /** Сколько раз подряд переподключаемся, прежде чем показать «Повторить». */
     private var retryAttempts = 0
 
-    /**
-     * Номер последнего поиска трека из альбома.
-     *
-     * Ответ приходит из сети через сотни миллисекунд, и за это время
-     * пользователь вполне может нажать другой трек. Без счётчика поздний
-     * ответ перебивает свежий — и включается не то, что только что нажали.
-     */
-    private var pendingAlbumLookups = 0L
-
-    /** Поколение playStream: устаревший resolve не должен ронять очередь. */
-    private var playGeneration = 0L
-
-    /** Текущая задача переподключения: отменяется при смене трека. */
     private var reconnectJob: Job? = null
+    private var playingLocalFile = false
+    private var localSource: Pair<String, String>? = null
 
-    /** Ссылка на текущий поток: нужна, чтобы перезапустить после обрыва. */
-    private var currentUrl: String? = null
+    private fun requestPlayback(work: suspend (Long) -> Unit) {
+        reconnectJob?.cancel()
+        playback.launch(viewModelScope, work)
+    }
 
     fun onQueryChange(value: String) {
         _query.value = value
-        viewModelScope.launch { repository.doSearch(value, _searchMode.value) }
+        runSearch(value, _searchMode.value, debounce = true)
     }
 
     /**
@@ -195,8 +212,18 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         _searchMode.value = mode
         SearchMode.save(getApplication(), mode)
         val current = _query.value
-        if (current.isNotBlank()) {
-            viewModelScope.launch { repository.doSearch(current, mode) }
+        runSearch(current, mode, debounce = false)
+    }
+
+    private fun runSearch(query: String, mode: SearchMode, debounce: Boolean) {
+        if (query.isBlank()) {
+            regularSearch.cancel()
+            repository.clear()
+            return
+        }
+        regularSearch.launch(viewModelScope) {
+            if (debounce) delay(250)
+            repository.doSearch(query, mode)
         }
     }
 
@@ -212,9 +239,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun play(track: Track, queue: List<Track>, album: AlbumContext?) {
         albumContext = album
-        playGeneration++
-        reconnectJob?.cancel()
-        val myGeneration = playGeneration
+        localSource = null
         _nowPlaying.value = track
         _streamState.value = StreamState.Resolving
         _playbackError.value = null
@@ -226,24 +251,24 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             PlaybackService.setRepeatMode(getApplication(), Player.REPEAT_MODE_OFF)
         }
 
-        viewModelScope.launch {
+        requestPlayback update@ { token ->
             // Резолвим только текущий трек: предзагрузка всей очереди
             // занимала секунды и откладывала начало playback.
             val resolved = resolver.resolve(track)
-            if (myGeneration != playGeneration) return@launch // тапнули другой трек
+            if (!playback.owns(token)) return@update
             if (resolved == null) {
                 _streamState.value = StreamState.Error(getApplication<Application>().getString(R.string.error_no_url))
-                return@launch
+                return@update
             }
-            startPlayback(track, resolved.url, userAgent = resolved.userAgent)
+            if (!startPlayback(track, resolved.url, userAgent = resolved.userAgent)) return@update
             loadRecommendations(track)
 
             // Остальные треки подтягиваем уже во время игры — по одному,
             // чтобы следующий был готов к моменту переключения.
             for (next in rest.take(QUEUE_PRELOAD)) {
-                if (myGeneration != playGeneration) return@launch
+                if (!playback.owns(token)) return@update
                 val nextResolved = resolver.resolve(next)
-                if (nextResolved != null && myGeneration == playGeneration) {
+                if (nextResolved != null && playback.owns(token)) {
                     streamQueue.add(next to nextResolved.url)
                     attachRotatingLink(next, nextResolved.url, nextResolved.userAgent)
                     PlaybackService.appendToQueue(getApplication(), next, nextResolved.url)
@@ -260,48 +285,48 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         resumeMs: Long = 0L,
         userAgent: String? = null,
         linkRotates: Boolean = true,
-    ) {
-        currentUrl = url
-        if (resetQueue) {
-            streamQueue = mutableListOf(track to url)
-            PlaybackService.clearStreamSessions()
-        } else {
-            val index = streamQueue.indexOfFirst { it.first.id == track.id }
-            if (index >= 0) streamQueue[index] = track to url else streamQueue.add(0, track to url)
+    ): Boolean {
+        val nextQueue = if (resetQueue) mutableListOf(track to url) else streamQueue.toMutableList()
+        if (!resetQueue) {
+            val index = nextQueue.indexOfFirst { it.first.id == track.id }
+            if (index >= 0) nextQueue[index] = track to url else nextQueue.add(0, track to url)
         }
-        if (linkRotates) attachRotatingLink(track, url, userAgent)
-        PlaybackService.playStream(
-            getApplication(), track, url,
-            streamQueue.toList(),
-            resumeMs, userAgent,
-        )
+        if (!PlaybackService.playStream(
+                getApplication(), track, url, nextQueue, resumeMs, userAgent,
+                beforePrepare = {
+                    if (resetQueue) PlaybackService.clearStreamSessions()
+                    if (linkRotates) attachRotatingLink(track, url, userAgent)
+                },
+            )
+        ) {
+            val message = getApplication<Application>().getString(R.string.error_player_unavailable)
+            _playbackError.value = message
+            _streamState.value = StreamState.Error(message)
+            return false
+        }
+        playingLocalFile = !linkRotates
+        streamQueue = nextQueue
         _playbackError.value = null
         _streamState.value = StreamState.Ready
-        // Счётчик попыток обнуляется только на НОВОМ треке, выбранном
-        // пользователем. Раньше он обнулялся здесь всегда — и переподключение
-        // обнуляло счётчик сам у себя: попытка успевала дойти до startPlayback
-        // и обнулить число, которое сама же только что увеличила. В логе
-        // поэтому девять раз подряд шло «переподключение 1/3», лимит в 3 был
-        // недостижим в принципе, а пауза застряла на 700 мс.
-        // С reconnect счётчик не сбрасывается: с лимитом это ломает
-        // автопереподключение насовсем, а без лимита — честный счёт попыток.
         if (resetQueue) retryAttempts = 0
+        return true
     }
 
     /**
      * Авто-переподключение после обрыва: ссылка YouTube живёт несколько часов
      * и привязана к IP, поэтому при 403/таймауте её нужно взять заново.
      */
-    private fun reconnect(app: Application) {
+    private fun reconnect(app: Application, resumeMs: Long) {
         val track = _nowPlaying.value ?: return
-        if (track.isLive) return                       // у трансляций ссылка не протухает
-        val myGeneration = playGeneration
+        if (track.isLive || playingLocalFile) return
+        if (PlaybackService.player(app)?.playWhenReady != true) return
+        val myGeneration = playback.token()
         reconnectJob?.cancel()
         reconnectJob = viewModelScope.launch {
             // Ссылка может не получиться с первого раза — тогда повторяем
             // внутри того же цикла, а не ждём новой ошибки от плеера: ошибки
             // уже не будет, некому её породить.
-            while (myGeneration == playGeneration) {
+            while (playback.owns(myGeneration) && PlaybackService.player(app)?.playWhenReady == true) {
                 retryAttempts++
                 val attempt = retryAttempts
                 _streamState.value = StreamState.Resolving
@@ -312,11 +337,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     "переподключение №$attempt: «${track.title}»",
                 )
                 delay(ReconnectPolicy.delayMs(attempt))
-                if (myGeneration != playGeneration) return@launch
+                if (!playback.owns(myGeneration) || PlaybackService.player(app)?.playWhenReady != true) return@launch
                 val resolved = resolver.resolve(track)
-                if (myGeneration != playGeneration) return@launch
+                if (!playback.owns(myGeneration) || PlaybackService.player(app)?.playWhenReady != true) return@launch
                 if (resolved != null) {
-                    startPlayback(track, resolved.url, resetQueue = false, userAgent = resolved.userAgent)
+                    startPlayback(track, resolved.url, resetQueue = false, resumeMs = resumeMs, userAgent = resolved.userAgent)
                     return@launch
                 }
                 com.volna.player.LogBuffer.e(
@@ -341,19 +366,17 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Скачать трек в общую папку Music/Volna. */
     fun download(track: Track) {
-        downloads.download(track) { result ->
-            // Успешный файл уходит в реестр внутри DownloadManager, а наружу
-            // отдаётся только ошибка: временный файл к этому моменту удалён.
-            result.onFailure { refreshSaved() }
-            refreshSaved()
-        }
+        downloads.download(track) { refreshSaved() }
     }
 
     fun cancelDownload(trackId: String) = downloads.cancel(trackId)
 
     /** Перечитывает реестр: он меняется и при загрузке, и при удалении. */
     fun refreshSaved() {
-        _savedTracks.value = downloads.store.list()
+        savedRefresh.launch(viewModelScope) { token ->
+            val saved = withContext(Dispatchers.IO) { downloads.store.list() }
+            if (savedRefresh.owns(token)) _savedTracks.value = saved
+        }
     }
 
     /**
@@ -378,13 +401,16 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             album = item.album,
         )
         albumContext = null
-        playGeneration++
-        reconnectJob?.cancel()
+        localSource = track.id to item.uri
         retryAttempts = 0
         _nowPlaying.value = track
-        _streamState.value = StreamState.Ready
+        _streamState.value = StreamState.Resolving
         _playbackError.value = null
-        viewModelScope.launch { startPlayback(track, item.uri) }
+        recommendationSearch.cancel()
+        lastRecommendationsFor = null
+        _recommendations.value = emptyList()
+        _recommendationsLoading.value = false
+        requestPlayback { startPlayback(track, item.uri, linkRotates = false) }
     }
 
     // ── Библиотека: «нравится» и плейлисты ────────────────────────────────
@@ -445,8 +471,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Удаляет файл с диска и запись из реестра. */
     fun deleteSaved(trackId: String) {
-        downloads.store.remove(trackId)
-        refreshSaved()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { downloads.store.remove(trackId) }
+            refreshSaved()
+        }
     }
 
     /**
@@ -484,7 +512,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Готовая ссылка на трек в YouTube для «Поделиться». */
     fun savedSourceUrl(trackId: String): String =
-        downloads.store.find(trackId)?.sourceUrl
+        _savedTracks.value.firstOrNull { it.id == trackId }?.sourceUrl
             ?: "https://www.youtube.com/watch?v=$trackId"
 
     fun togglePlayPause() {
@@ -494,7 +522,17 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             _nowPlaying.value?.let { play(it, emptyList(), albumContext) }
             return
         }
-        if (player.isPlaying) player.pause() else player.play()
+        if (player.playWhenReady) {
+            reconnectJob?.cancel()
+            _playbackError.value?.let { _streamState.value = StreamState.Error(it) }
+            player.pause()
+        } else {
+            if (player.playbackState == Player.STATE_IDLE && _streamState.value is StreamState.Error) {
+                retryStream()
+            } else {
+                player.play()
+            }
+        }
         _isPlaying.value = player.isPlaying
     }
 
@@ -519,7 +557,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun onTrackFinished(finishedId: String?) {
         val current = _nowPlaying.value ?: return
-        if (!AlbumOrder.isFresh(finishedId, current.id)) return   // устаревшее
+        if (_streamState.value != StreamState.Ready || !AlbumOrder.isFresh(finishedId, current.id)) return
         if (!AlbumOrder.shouldAdvance(_repeatMode.value)) return
         com.volna.player.LogBuffer.d(
             "PlayerViewModel",
@@ -540,8 +578,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
      * на него лимит бессмысленно — тут их и так нет.
      */
     private fun recoverFromStall(track: Track, positionMs: Long) {
-        viewModelScope.launch {
+        if (reconnectJob?.isActive == true) return
+        val token = playback.token()
+        reconnectJob = viewModelScope.launch {
             val resolved = resolver.resolve(track)
+            if (!playback.owns(token) || _nowPlaying.value?.id != track.id ||
+                PlaybackService.player(getApplication())?.playWhenReady != true
+            ) return@launch
             if (resolved == null) {
                 com.volna.player.LogBuffer.e(
                     "PlayerViewModel",
@@ -609,32 +652,28 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             if (delta > 0 && size == 1) playFromRadio() else PlaybackService.seekTo(getApplication(), 0L)
             return
         }
-        val index = streamQueue.indexOfFirst { it.first.id == current.id }.coerceAtLeast(0)
-        val nextIndex = (index + delta + size) % size
+        val index = streamQueue.indexOfFirst { it.first.id == current.id }
+        val nextIndex = adjacentQueueIndex(index, size, delta) ?: return
         val (track, _) = streamQueue[nextIndex]
-        // Ссылка из очереди могла протухнуть, поэтому берём свежую
-        playStream(track, emptyList())
+        if (PlaybackService.seekToQueuedTrack(getApplication(), track.id)) {
+            reconnectJob?.cancel()
+            retryAttempts = 0
+            _nowPlaying.value = track
+            _position.value = 0L
+            _playbackError.value = null
+            _streamState.value = StreamState.Ready
+            loadRecommendations(track)
+        } else {
+            // The service may have been destroyed; don't throw away the rest of the queue.
+            playStream(track, streamQueue.map { it.first })
+        }
     }
 
     /** Играет трек альбома по индексу: ищет его на YouTube и запускает. */
     private fun playAlbumTrack(index: Int) {
         val album = albumContext ?: return
-        val catalogTrack = album.tracks.getOrNull(index) ?: return
-        // Пока идёт поиск, пользователь может нажать другой трек: без этой
-        // метки поздний ответ перебьёт свежий запрос и включит не то.
-        val myGeneration = ++pendingAlbumLookups
-        viewModelScope.launch {
-            _streamState.value = StreamState.Resolving
-            val found = findCatalogTrack(catalogTrack)
-            if (myGeneration != pendingAlbumLookups) return@launch   // нажали другое
-            if (found == null) {
-                // Трек не нашёлся: молча переходим дальше, чтобы не встать колом.
-                if (index != album.index) step(1)
-                return@launch
-            }
-            // Очередь альбома строим сами: результаты поиска нам не нужны.
-            play(found, emptyList(), AlbumContext(album.tracks, index))
-        }
+        val track = album.tracks.getOrNull(index) ?: return
+        resolveCatalogSelection(track, AlbumContext(album.tracks, index))
     }
 
     /**
@@ -657,11 +696,17 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             play(mine.first(), mine, album = null)
             return
         }
-        viewModelScope.launch {
+        requestPlayback update@ { token ->
             _streamState.value = StreamState.Resolving
             val similar = RecommendationClient.similar(track.id)
+            if (!playback.owns(token) || _nowPlaying.value?.id != track.id) return@update
             _recommendations.value = similar
-            val next = similar.firstOrNull { it.id != track.id } ?: return@launch
+            lastRecommendationsFor = track.id
+            val next = similar.firstOrNull { it.id != track.id }
+            if (next == null) {
+                _streamState.value = StreamState.Ready
+                return@update
+            }
             play(next, similar, album = null)
         }
     }
@@ -706,10 +751,6 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         _repeatMode.value = next
     }
 
-    fun onPlaybackStateChanged(playing: Boolean) {
-        _isPlaying.value = playing
-    }
-
     fun onProgress(positionMs: Long, durationMs: Long) {
         _position.value = positionMs
         _duration.value = durationMs
@@ -750,111 +791,125 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val _catalogLoading = MutableStateFlow(false)
     val catalogLoading: StateFlow<Boolean> = _catalogLoading.asStateFlow()
 
-    /** Как только включили трек — подгружаем похожее. */
     private var lastRecommendationsFor: String? = null
+    private var albumsFor: Long? = null
 
     private fun loadRecommendations(track: Track) {
         if (lastRecommendationsFor == track.id) return
-        lastRecommendationsFor = track.id
+        lastRecommendationsFor = null
+        _recommendations.value = emptyList()
         _recommendationsLoading.value = true
-        viewModelScope.launch {
-            _recommendations.value = RecommendationClient.similar(track.id)
-            _recommendationsLoading.value = false
+        recommendationSearch.launch(viewModelScope) { token ->
+            try {
+                val result = RecommendationClient.similar(track.id)
+                if (recommendationSearch.owns(token) && _nowPlaying.value?.id == track.id) {
+                    _recommendations.value = result
+                    lastRecommendationsFor = track.id
+                }
+            } finally {
+                if (recommendationSearch.owns(token)) _recommendationsLoading.value = false
+            }
         }
     }
 
     fun onArtistQueryChange(value: String) {
         _artistQuery.value = value
-        if (value.trim().length < 2) {
+        val query = value.trim()
+        if (query.length < 2) {
+            artistSearch.cancel()
             _artists.value = emptyList()
+            _artistsLoading.value = false
             return
         }
         _artistsLoading.value = true
-        viewModelScope.launch {
-            _artists.value = MusicCatalog.searchArtists(value)
-            _artistsLoading.value = false
+        artistSearch.launch(viewModelScope) { token ->
+            try {
+                delay(300)
+                val result = MusicCatalog.searchArtists(query)
+                if (artistSearch.owns(token)) _artists.value = result
+            } finally {
+                if (artistSearch.owns(token)) _artistsLoading.value = false
+            }
         }
     }
 
     fun openArtist(artist: MusicCatalog.Artist) {
         _catalogLoading.value = true
-        viewModelScope.launch {
-            _albums.value = MusicCatalog.albumsOf(artist)
-            _catalogLoading.value = false
+        _albums.value = emptyList()
+        albumsFor = null
+        catalogDetails.launch(viewModelScope) { token ->
+            try {
+                val result = MusicCatalog.albumsOf(artist)
+                if (catalogDetails.owns(token)) {
+                    _albums.value = result
+                    albumsFor = artist.id
+                }
+            } finally {
+                if (catalogDetails.owns(token)) _catalogLoading.value = false
+            }
         }
     }
 
-    /**
-     * «Слушать всё» по исполнителю: все треки всех его альбомов подряд.
-     *
-     * Отдельную очередь не заводим — треклист кладётся в тот же _albumTracks,
-     * поэтому «вперёд» и повтор уже работают как надо, а каждый следующий трек
-     * ищется тем же подбором, что и трек альбома.
-     *
-     * Дубли схлопываются по названию: один и тот же трек часто лежит в
-     * нескольких релизах (сингл и альбом), и без этого он играл бы дважды.
-     */
     fun playAllArtist(artist: MusicCatalog.Artist) {
-        _catalogLoading.value = true
-        viewModelScope.launch {
-            val albums = _albums.value.ifEmpty { MusicCatalog.albumsOf(artist) }
-            val all = ArtistQueue.build(albums.map { MusicCatalog.tracksOf(it) })
+        requestPlayback update@ { token ->
+            _streamState.value = StreamState.Resolving
+            val knownAlbums = if (albumsFor == artist.id) _albums.value else emptyList()
+            val albums = knownAlbums.ifEmpty { MusicCatalog.albumsOf(artist) }
+            // Bound parallel metadata requests while keeping result order.
+            val perAlbum = coroutineScope {
+                albums.chunked(4).flatMap { batch ->
+                    batch.map { album -> async { MusicCatalog.tracksOf(album) } }.awaitAll()
+                }
+            }
+            val all = ArtistQueue.build(perAlbum)
+            if (!playback.owns(token)) return@update
             if (all.isEmpty()) {
-                _catalogLoading.value = false
                 _streamState.value = StreamState.Error(
                     getApplication<Application>().getString(R.string.error_artist_no_tracks),
                 )
-                return@launch
+                return@update
             }
-            _albumTracks.value = all
-            _catalogLoading.value = false
-            // Список уже перемешан целиком, поэтому стартуем с первого: так
-            // «слушать всё» звучит как случайные треки из всех альбомов, а не
-            // как альбомы по очереди.
-            playCatalogTrack(all.first())
+            resolveCatalogSelection(all.first(), AlbumContext(all, 0))
         }
     }
 
     fun openAlbum(album: MusicCatalog.Album) {
         _catalogLoading.value = true
-        viewModelScope.launch {
-            _albumTracks.value = MusicCatalog.tracksOf(album)
-            _catalogLoading.value = false
+        _albumTracks.value = emptyList()
+        catalogDetails.launch(viewModelScope) { token ->
+            try {
+                val result = MusicCatalog.tracksOf(album)
+                if (catalogDetails.owns(token)) _albumTracks.value = result
+            } finally {
+                if (catalogDetails.owns(token)) _catalogLoading.value = false
+            }
         }
     }
 
-    /**
-     * Трек альбома играет через поиск YouTube: id iTunes не является
-     * ссылкой на видео, поэтому находим версию и стримим её.
-     *
-     * Раньше брался просто первый результат — им оказывалось любое видео
-     * (часто стрим или ремикс), которое не играло. Теперь выбираем
-     * самое похожее по названию и исполнителю.
-     */
     fun playCatalogTrack(catalogTrack: MusicCatalog.CatalogTrack) {
-        _artistQuery.value = catalogTrack.searchQuery   // показываем, что ищем
-        // Ищем позицию в открытом альбоме: по ней «вперёд» пойдёт по треклисту.
         val tracks = _albumTracks.value
-        val index = tracks.indexOfFirst {
-            it.number == catalogTrack.number && it.title == catalogTrack.title
-        }
-        val context = if (index >= 0) AlbumContext(tracks, index) else null
-        // Прямое нажатие на трек важнее любого поиска, который уже летит:
-        // помечаем его тем же счётчиком, иначе он перебьёт свежий запрос.
-        val myGeneration = ++pendingAlbumLookups
-        viewModelScope.launch {
+        val index = tracks.indexOf(catalogTrack)
+        resolveCatalogSelection(catalogTrack, if (index >= 0) AlbumContext(tracks, index) else null)
+    }
+
+    private fun resolveCatalogSelection(catalogTrack: MusicCatalog.CatalogTrack, context: AlbumContext?) {
+        requestPlayback update@ { token ->
             _streamState.value = StreamState.Resolving
-            val found = findCatalogTrack(catalogTrack)
-            if (myGeneration != pendingAlbumLookups) return@launch   // нажали другое
+            val (found, needsNotice) = findCatalogTrack(catalogTrack)
+            if (!playback.owns(token)) return@update
             if (found == null) {
                 _streamState.value = StreamState.Error(
                     getApplication<Application>().getString(
                         R.string.error_not_found_on_youtube, catalogTrack.title,
                     ),
                 )
-                return@launch
+                return@update
             }
-            // Очередь альбома ведём сами, поэтому результаты поиска в неё не идут.
+            if (needsNotice) {
+                _notice.value = getApplication<Application>().getString(
+                    R.string.notice_not_in_music, catalogTrack.title,
+                )
+            }
             play(found, emptyList(), context)
         }
     }
@@ -892,35 +947,30 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
      */
     private suspend fun findCatalogTrack(
         catalogTrack: MusicCatalog.CatalogTrack,
-    ): Track? {
-        val strict = runCatching {
-            repository.doSearch(catalogTrack.searchQuery, SearchMode.Tracks)
-            CatalogMatch.pick(catalogTrack.title, catalogTrack.artistName, repository.tracks.value)
-        }.getOrNull()
-        if (strict != null) return strict
-
-        // В каталоге трека нет: ищем в видео, где найдётся клип или запись.
-        com.volna.player.LogBuffer.w(
-            "PlayerViewModel",
-            "в YouTube Music нет «${catalogTrack.title}», ищу в видео",
-        )
-        val loose = runCatching {
-            repository.doSearch(catalogTrack.searchQuery, SearchMode.Videos)
-            CatalogMatch.pickLoose(catalogTrack.title, repository.tracks.value)
-        }.getOrNull()
-        if (loose != null) {
-            // Предупреждаем: это может быть не тот исполнитель.
-            _notice.value = getApplication<Application>().getString(
-                R.string.notice_not_in_music, catalogTrack.title,
-            )
+    ): Pair<Track?, Boolean> {
+        suspend fun results(mode: SearchMode): List<Track> = try {
+            catalogSearch.search(catalogTrack.searchQuery, 25, mode)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            emptyList()
         }
-        return loose
+
+        val strict = CatalogMatch.pick(catalogTrack.title, catalogTrack.artistName, results(SearchMode.Tracks))
+        if (strict != null) return strict to false
+        val loose = CatalogMatch.pickLoose(catalogTrack.title, results(SearchMode.Videos))
+        return loose to (loose != null)
     }
 
     /** Повторная попытка после обрыва: ссылка могла протухнуть. */
     fun retryStream() {
         val track = _nowPlaying.value ?: return
         retryAttempts = 0
+        localSource?.takeIf { it.first == track.id }?.let { (_, uri) ->
+            _streamState.value = StreamState.Resolving
+            requestPlayback { startPlayback(track, uri, linkRotates = false) }
+            return
+        }
         // Контекст альбома сохраняем: обрыв не должен сбрасывать треклист.
         play(track, emptyList(), albumContext)
     }

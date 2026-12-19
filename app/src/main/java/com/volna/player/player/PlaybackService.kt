@@ -38,7 +38,9 @@ import java.io.File
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import javax.net.ssl.SSLException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -57,10 +59,13 @@ import kotlinx.coroutines.flow.asStateFlow
  * «Подключение…», поэтому ошибки разбора сети уезжают наружу через [error]
  * и [faults] — на них подписан ViewModel и перезапрашивает ссылку.
  */
+data class PlaybackInterruption(val mediaId: String, val positionMs: Long)
+
 class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private var exoPlayer: ExoPlayer? = null
+    private var streamCache: SimpleCache? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -81,13 +86,15 @@ class PlaybackService : MediaSessionService() {
         // Теперь первым уведомление публикуем мы, и без канала оно уходит в
         // никуда: сервис формально станет foreground, а уведомления не будет —
         // и это ровно тот случай, который система наказывает.
-        getSystemService(NotificationManager::class.java)?.createNotificationChannel(
-            NotificationChannel(
-                NOTIFICATION_CHANNEL_ID,
-                getString(com.volna.player.R.string.app_name),
-                NotificationManager.IMPORTANCE_LOW,
-            ),
-        )
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            getSystemService(NotificationManager::class.java)?.createNotificationChannel(
+                NotificationChannel(
+                    NOTIFICATION_CHANNEL_ID,
+                    getString(com.volna.player.R.string.app_name),
+                    NotificationManager.IMPORTANCE_LOW,
+                ),
+            )
+        }
 
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(StreamResolver.USER_AGENT)
@@ -100,7 +107,6 @@ class PlaybackService : MediaSessionService() {
         // setDefaultRequestProperties — ExoPlayer перетирает его своим, а при
         // первом открытии файла не формирует вовсе. Из-за этого YouTube
         // отвечал 403, и трек начинал играть только с третьей попытки.
-        val rangedFactory = DataSource.Factory { RangeDataSource(httpFactory.createDataSource(), streamUserAgent) }
         // Ссылка на поток живёт недолго: YouTube отдаёт её с ограничением по
         // объёму. Раньше обрыв доходил до плеера, и трек начинался заново.
         // Теперь источник сам берёт новую ссылку и продолжает с той же
@@ -117,7 +123,7 @@ class PlaybackService : MediaSessionService() {
         val cache = SimpleCache(
             File(cacheDir, "stream"), LeastRecentlyUsedCacheEvictor(MAX_CACHE_BYTES),
             StandaloneDatabaseProvider(this)
-        )
+        ).also { streamCache = it }
         val cacheFactory = CacheDataSource.Factory()
             .setCache(cache)
             .setUpstreamDataSourceFactory(upstream)
@@ -142,7 +148,6 @@ class PlaybackService : MediaSessionService() {
 
         exoPlayer?.addListener(playerListener)
         mediaSession = MediaSession.Builder(this, exoPlayer!!).build()
-        stallHandler.postDelayed(stallWatch, STALL_TICK_MS)
     }
 
     /**
@@ -204,6 +209,7 @@ class PlaybackService : MediaSessionService() {
     private val stallHandler = Handler(Looper.getMainLooper())
     private var lastPosition = -1L
     private var stuckTicks = 0
+    private var watchingStall = false
 
     /**
      * Явно уходим в foreground, и не полагаемся на Media3.
@@ -248,9 +254,10 @@ class PlaybackService : MediaSessionService() {
     private val stallWatch = object : Runnable {
         override fun run() {
             val player = exoPlayer
-            if (player != null) {
+            if (player != null && watchingStall) {
                 val position = player.currentPosition
-                val playing = player.playWhenReady
+                val playing = player.playWhenReady &&
+                    player.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
                 val state = player.playbackState
                 stuckTicks = StallDetector.nextStreak(
                     playing, state, position, lastPosition, stuckTicks,
@@ -265,15 +272,35 @@ class PlaybackService : MediaSessionService() {
                         "ЗАВИСАНИЕ на ${position}мс: буфер=${player.bufferedPercentage}% " +
                             "позади буфера=${position - player.bufferedPosition}мс",
                     )
-                    _stalled.tryEmit(position)
+                    player.currentMediaItem?.mediaId?.let { id ->
+                        _stalled.tryEmit(PlaybackInterruption(id, position))
+                    }
                 }
                 lastPosition = position
             }
-            stallHandler.postDelayed(this, STALL_TICK_MS)
+            if (watchingStall) stallHandler.postDelayed(this, STALL_TICK_MS)
         }
     }
 
     private val playerListener = object : Player.Listener {
+        override fun onEvents(player: Player, events: Player.Events) {
+            val active = player.playWhenReady &&
+                player.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
+            val state = player.playbackState
+            val watch = active && state == Player.STATE_READY
+            if (watch != watchingStall) {
+                watchingStall = watch
+                resetStallWatch()
+                if (watch) stallHandler.postDelayed(stallWatch, STALL_TICK_MS)
+                else stallHandler.removeCallbacks(stallWatch)
+            }
+            if (active && (state == Player.STATE_READY || state == Player.STATE_BUFFERING)) {
+                acquireWakeLock()
+            } else {
+                releaseWakeLock()
+            }
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
             _buffering.value = playbackState == Player.STATE_BUFFERING
             // Позиция и объём в буфере на каждой смене состояния: по ним видно,
@@ -352,7 +379,7 @@ class PlaybackService : MediaSessionService() {
             // понять причину нельзя, коды у Media3 различают близкие случаи.
             com.volna.player.LogBuffer.e(
                 "PlaybackService",
-                "обрыв: $reason, код=${error.errorCodeName}, uri=${error.localizedMessage}",
+                "обрыв: $reason, код=${error.errorCodeName}",
             )
             _buffering.value = false
             _isPlayingState.value = false
@@ -363,7 +390,11 @@ class PlaybackService : MediaSessionService() {
             // переставало работать совсем: в логе оставалось «переподключаемся»,
             // а по факту ничего не происходило. Проверено на живых ссылках:
             // свежая отдаёт 200/206, отработавшая — 403.
-            _faults.tryEmit(Unit)
+            exoPlayer?.let { player ->
+                player.currentMediaItem?.mediaId?.let { id ->
+                    _faults.tryEmit(PlaybackInterruption(id, player.currentPosition.coerceAtLeast(0L)))
+                }
+            }
         }
     }
 
@@ -439,16 +470,25 @@ class PlaybackService : MediaSessionService() {
                 "состояние=${p?.let { stateName(it.playbackState) }} " +
                 "в очереди=${p?.mediaItemCount} позиция=${p?.currentPosition}",
         )
+        watchingStall = false
         stallHandler.removeCallbacks(stallWatch)
         releaseWakeLock()
         exoPlayer?.removeListener(playerListener)
         mediaSession?.release()
         exoPlayer?.release()
+        streamCache?.release()
+        streamCache = null
         mediaSession = null
         exoPlayer = null
         inForeground = false
         streamSessions.clear()
-        if (instance === this) instance = null
+        if (instance === this) {
+            instance = null
+            _buffering.value = false
+            _isPlayingState.value = false
+            _currentMediaId.value = null
+            _error.value = null
+        }
         super.onDestroy()
     }
 
@@ -505,8 +545,8 @@ class PlaybackService : MediaSessionService() {
          * поэтому свежая ссылка от него спасает. Проверено на живых
          * потоках: новая отдаёт 200/206, отработавшая — 403.
          */
-        private val _faults = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
-        val faults: SharedFlow<Unit> = _faults.asSharedFlow()
+        private val _faults = MutableSharedFlow<PlaybackInterruption>(extraBufferCapacity = 4)
+        val faults: SharedFlow<PlaybackInterruption> = _faults.asSharedFlow()
 
         /**
          * Трек доиграл до конца.
@@ -526,8 +566,8 @@ class PlaybackService : MediaSessionService() {
          * снаружи это неотличимо от «пользователь нажал паузу», поэтому
          * без отдельного сигнала зависание не ловилось никем.
          */
-        private val _stalled = MutableSharedFlow<Long>(extraBufferCapacity = 2)
-        val stalled: SharedFlow<Long> = _stalled.asSharedFlow()
+        private val _stalled = MutableSharedFlow<PlaybackInterruption>(extraBufferCapacity = 2)
+        val stalled: SharedFlow<PlaybackInterruption> = _stalled.asSharedFlow()
 
         /** mediaId текущего MediaItem: обновляется при автопереходе очереди. */
         private val _currentMediaId = MutableStateFlow<String?>(null)
@@ -625,15 +665,18 @@ class PlaybackService : MediaSessionService() {
             queue: List<Pair<Track, String>>,
             startPositionMs: Long = 0L,
             userAgent: String? = null,
-        ) {
+            beforePrepare: () -> Unit = {},
+        ): Boolean {
             ensureStarted(context)
             val player = awaitPlayer()
+            currentCoroutineContext().ensureActive()
             if (player == null) {
                 val message = context.getString(R.string.error_player_unavailable)
                 Log.w(TAG, "Плеер не поднялся, стрим не запущен: $message")
                 _error.value = message
-                return
+                return false
             }
+            beforePrepare()
             // Уходим в foreground сразу, как только сервис поднялся: на это
             // есть 5 секунд, а awaitPlayer() сам по себе ждёт до двух. Откладывать
             // до конца подготовки нельзя — иначе окно закроется на ровной минуте,
@@ -685,7 +728,6 @@ class PlaybackService : MediaSessionService() {
                 "старт: playWhenReady=${player.playWhenReady} " +
                     "подавление=${suppressionName(player.playbackSuppressionReason)}",
             )
-            instance?.acquireWakeLock()
             player.play()
             com.volna.player.LogBuffer.d(
                 "PlaybackService",
@@ -693,6 +735,7 @@ class PlaybackService : MediaSessionService() {
                     "подавление=${suppressionName(player.playbackSuppressionReason)} " +
                     "isPlaying=${player.isPlaying}",
             )
+            return true
         }
 
         /**
@@ -750,6 +793,20 @@ class PlaybackService : MediaSessionService() {
             }
             player.addMediaItem(buildItem(track, url))
             player.prepare()
+        }
+
+        /** Jump within the existing Media3 timeline without rebuilding the queue. */
+        fun seekToQueuedTrack(context: Context, mediaId: String): Boolean {
+            val player = player(context) ?: return false
+            val index = (0 until player.mediaItemCount).firstOrNull {
+                player.getMediaItemAt(it).mediaId == mediaId
+            } ?: return false
+            instance?.resetStallWatch()
+            _error.value = null
+            player.seekToDefaultPosition(index)
+            if (player.playbackState == Player.STATE_IDLE) player.prepare()
+            player.play()
+            return true
         }
 
         /** Перемотка на [positionMs]. */

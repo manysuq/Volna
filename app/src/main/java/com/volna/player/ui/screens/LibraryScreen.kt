@@ -86,18 +86,20 @@ fun LibraryScreen(
 ) {
     var showCreate by remember { mutableStateOf(false) }
     val savedIds = remember(saved) { saved.mapTo(mutableSetOf()) { it.id } }
+    val favoriteIds = remember(favorites) { favorites.mapTo(mutableSetOf()) { it.id } }
 
     fun playItem(track: Track, queue: List<Track>) {
         if (track.id in savedIds) onPlaySaved(track.id) else onPlay(track, queue)
     }
 
     fun downloadState(track: Track): DownloadProgress? =
-        progressMap[track.id] ?: savedTrackStub(track.id in savedIds)
+        progressMap[track.id] ?: SavedTrackMarker.takeIf { track.id in savedIds }
 
     if (openPlaylist != null) {
         PlaylistContent(
             playlist = openPlaylist,
             tracks = playlistTracks,
+            favoriteIds = favoriteIds,
             currentTrackId = currentTrackId,
             onBack = onClosePlaylist,
             onPlay = ::playItem,
@@ -180,8 +182,7 @@ fun LibraryScreen(
  * Реестр загрузок живёт в памяти и после перезапуска пуст, поэтому медиатека
  * сама не знала, что трек скачан. Отметка восстанавливает это знание.
  */
-private fun savedTrackStub(isSaved: Boolean): DownloadProgress? =
-    if (isSaved) DownloadProgress(trackId = "", state = DownloadState.DONE) else null
+private val SavedTrackMarker = DownloadProgress(trackId = "", state = DownloadState.DONE)
 
 @Composable
 private fun SectionTitle(textRes: Int) {
@@ -245,6 +246,7 @@ private fun PlaylistRow(playlist: Playlist, onOpen: () -> Unit, onDelete: () -> 
 private fun PlaylistContent(
     playlist: Playlist,
     tracks: List<Track>,
+    favoriteIds: Set<String>,
     currentTrackId: String?,
     onBack: () -> Unit,
     onPlay: (Track, List<Track>) -> Unit,
@@ -285,12 +287,12 @@ private fun PlaylistContent(
         }
 
         LazyColumn(contentPadding = PaddingValues(bottom = 120.dp)) {
-            itemsIndexed(tracks) { index, track ->
+            itemsIndexed(tracks, key = { _, track -> track.id }) { index, track ->
                 LibraryTrackRow(
                     track = track,
                     download = downloadState(track),
                     isCurrent = track.id == currentTrackId,
-                    isFavorite = false,
+                    isFavorite = track.id in favoriteIds,
                     onPlay = { onPlay(track, tracks) },
                     onToggleFavorite = { onToggleFavorite(track) },
                     onMoveUp = if (index > 0) ({ onMove(track.id, -1) }) else null,

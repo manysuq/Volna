@@ -32,6 +32,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,6 +57,7 @@ fun ArtistScreen(
     modifier: Modifier = Modifier,
     onPlayAll: () -> Unit = { },
 ) {
+    val uniqueAlbums = remember(albums) { albums.distinctBy { it.id } }
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 120.dp),
@@ -141,7 +143,7 @@ fun ArtistScreen(
                     contentAlignment = Alignment.Center,
                 ) { androidx.compose.material3.LoadingIndicator(Modifier.size(48.dp)) }
             }
-        } else if (albums.isEmpty()) {
+        } else if (uniqueAlbums.isEmpty()) {
             item {
                 Text(
                     text = stringResource(R.string.albums_empty),
@@ -156,7 +158,7 @@ fun ArtistScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    items(albums, key = { it.id }) { album ->
+                    items(uniqueAlbums, key = { it.id }) { album ->
                         AlbumCard(album) { onOpenAlbum(album) }
                     }
                 }
